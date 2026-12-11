@@ -1,0 +1,18 @@
+id: e1a
+description: Galeri jenis lintasan pada skenario Matahari-Bumi dan Bumi-satelit LEO
+integrator: verlet
+N: 2000
+r_max_factor: 50
+runs:
+  - scenario: sun_earth
+    k: [0.7, 1.0, 1.2]
+    t_end: {orbits: 3}
+  - scenario: sun_earth
+    k: [sqrt2, 1.6]
+    t_end: {ref_periods: 40}
+  - scenario: earth_leo
+    k: [1.0, 0.95]
+    t_end: {orbits: 3}
+  - scenario: earth_leo
+    k: 1.5
+    t_end: {ref_periods: 40}

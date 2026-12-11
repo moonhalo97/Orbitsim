@@ -1,0 +1,8 @@
+id: e1b
+description: Perbandingan visual empat integrator pada langkah waktu kasar
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 100
+t_end: {orbits: 10}
+r_max_factor: 50

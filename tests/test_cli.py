@@ -1,0 +1,164 @@
+"""Smoke test ringan entrypoint CLI orbitsim (run, analyze, package)."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from orbitsim.__main__ import build_parser, main
+from orbitsim.io import DERIVED_SUBDIR, RUNS_SUBDIR
+
+
+def test_build_parser_parses_subcommands_and_options() -> None:
+    parser = build_parser()
+
+    args_run = parser.parse_args(["run", "experiments/e1a.yaml"])
+    assert args_run.command == "run"
+    assert args_run.config == Path("experiments/e1a.yaml")
+    assert args_run.data_dir == Path("data")
+
+    args_run_custom = parser.parse_args(
+        ["run", "experiments/e1b.yaml", "--data-dir", "/tmp/custom_data"]
+    )
+    assert args_run_custom.data_dir == Path("/tmp/custom_data")
+
+    args_analyze = parser.parse_args(["analyze", "all", "--data-dir", "/tmp/d"])
+    assert args_analyze.command == "analyze"
+    assert args_analyze.experiment == "all"
+    assert args_analyze.data_dir == Path("/tmp/d")
+
+    args_pkg = parser.parse_args(["package"])
+    assert args_pkg.command == "package"
+    assert args_pkg.data_dir == Path("data")
+    assert args_pkg.output == Path("dataset.zip")
+
+    args_pkg_short = parser.parse_args(["package", "--data-dir", "/tmp/d", "-o", "/tmp/out.zip"])
+    assert args_pkg_short.data_dir == Path("/tmp/d")
+    assert args_pkg_short.output == Path("/tmp/out.zip")
+
+
+def test_cli_smoke_workflow_run_analyze_package(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg_e1a = tmp_path / "e1a_smoke.yaml"
+    cfg_e1a.write_text(
+        """\
+id: e1a
+description: Smoke test E1a
+integrator: verlet
+N: 20
+r_max_factor: 20
+runs:
+  - scenario: sun_earth
+    k: 1.0
+    t_end: {orbits: 1}
+  - scenario: earth_leo
+    k: 0.95
+    t_end: {orbits: 1}
+""",
+        encoding="utf-8",
+    )
+
+    cfg_e1b = tmp_path / "e1b_smoke.yaml"
+    cfg_e1b.write_text(
+        """\
+id: e1b
+description: Smoke test E1b
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 20
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    zip_path = tmp_path / "release" / "dataset.zip"
+
+    assert main(["run", str(cfg_e1a), "--data-dir", str(data_dir)]) == 0
+    assert main(["run", str(cfg_e1b), "--data-dir", str(data_dir)]) == 0
+    assert len(list((data_dir / RUNS_SUBDIR).iterdir())) == 6
+
+    assert main(["analyze", "e1a", "--data-dir", str(data_dir)]) == 0
+    assert (data_dir / DERIVED_SUBDIR / "F1.csv").is_file()
+
+    assert main(["analyze", "e1b", "--data-dir", str(data_dir)]) == 0
+    assert (data_dir / DERIVED_SUBDIR / "F2.csv").is_file()
+
+    assert main(["analyze", "all", "--data-dir", str(data_dir)]) == 0
+
+    assert main(["package", "--data-dir", str(data_dir), "--output", str(zip_path)]) == 0
+    assert zip_path.is_file()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        assert len(zf.namelist()) == 12
+
+    captured = capsys.readouterr()
+    assert "run" in captured.out.lower() or "selesai" in captured.out.lower()
+
+
+def test_cli_returns_nonzero_on_error_cases(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing_cfg = tmp_path / "does_not_exist.yaml"
+    assert main(["run", str(missing_cfg), "--data-dir", str(tmp_path)]) == 1
+    assert main(["analyze", "unknown_exp", "--data-dir", str(tmp_path)]) == 1
+    assert main(["package", "--data-dir", str(tmp_path), "--output", str(tmp_path / "x.zip")]) == 1
+
+    captured = capsys.readouterr()
+    assert len(captured.err.strip()) > 0
+
+
+def test_cli_subprocess_module_and_console_script_help(tmp_path: Path) -> None:
+    proc_mod = subprocess.run(
+        [sys.executable, "-m", "orbitsim", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_mod.returncode == 0
+    assert "run" in proc_mod.stdout
+    assert "analyze" in proc_mod.stdout
+    assert "package" in proc_mod.stdout
+
+    orbitsim_bin = shutil.which("orbitsim")
+    assert orbitsim_bin is not None
+    proc_bin = subprocess.run(
+        [orbitsim_bin, "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bin.returncode == 0
+    assert "orbitsim" in proc_bin.stdout
+
+    cfg = tmp_path / "mini.yaml"
+    cfg.write_text(
+        """\
+id: e1b
+description: Subprocess wiring smoke test
+scenario: sun_earth
+k: 1.0
+integrator: verlet
+N: 10
+t_end: {orbits: 1}
+""",
+        encoding="utf-8",
+    )
+    data_dir = tmp_path / "sub_data"
+    proc_run = subprocess.run(
+        [sys.executable, "-m", "orbitsim", "run", str(cfg), "--data-dir", str(data_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_run.returncode == 0
+    assert (data_dir / RUNS_SUBDIR / "e1b__sun_earth__k1.0__verlet__N10").is_dir()
