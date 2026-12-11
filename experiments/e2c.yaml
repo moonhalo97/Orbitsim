@@ -1,0 +1,9 @@
+id: e2c
+description: Validasi Hukum Kepler II (kecepatan sektor dA/dt dengan stride=1 dan 12 juring sama waktu)
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 2000
+t_end: {orbits: 1}
+r_max_factor: 50
+output_stride: 1

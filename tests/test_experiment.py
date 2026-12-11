@@ -69,6 +69,77 @@ def test_load_e1b_yaml_expands_four_integrators() -> None:
         assert spec.r_max_factor == 50.0
 
 
+def test_load_e2a_yaml_expands_four_integrators_long_term() -> None:
+    cfg = load_experiment_config(EXPERIMENTS_DIR / "e2a.yaml")
+    assert cfg.id == "e2a"
+    assert cfg.description.strip()
+    assert len(cfg.run_specs) == 4
+    assert [r.integrator for r in cfg.run_specs] == ["euler", "euler_cromer", "verlet", "rk4"]
+    for spec in cfg.run_specs:
+        assert spec.scenario == "sun_earth"
+        assert spec.k == pytest.approx(1.2)
+        assert spec.N == 200
+        assert spec.t_end == TimeHorizon(unit="orbits", value=100.0)
+        assert spec.r_max_factor == 50.0
+
+
+def test_load_e2b_yaml_expands_eight_bound_orbits() -> None:
+    cfg = load_experiment_config(EXPERIMENTS_DIR / "e2b.yaml")
+    assert cfg.id == "e2b"
+    assert cfg.description.strip()
+    assert len(cfg.run_specs) == 8
+
+    sun_runs = [r for r in cfg.run_specs if r.scenario == "sun_earth"]
+    leo_runs = [r for r in cfg.run_specs if r.scenario == "earth_leo"]
+    assert len(sun_runs) == 7
+    assert len(leo_runs) == 1
+    assert [r.k for r in sun_runs] == pytest.approx([0.5, 0.7, 0.9, 1.0, 1.1, 1.2, 1.3])
+    assert leo_runs[0].k == pytest.approx(1.0)
+
+    for spec in cfg.run_specs:
+        assert spec.integrator == "verlet"
+        assert spec.N == 2000
+        assert spec.t_end == TimeHorizon(unit="orbits", value=3.0)
+        assert spec.r_max_factor == 50.0
+
+
+def test_load_e2c_yaml_requires_unit_output_stride() -> None:
+    cfg = load_experiment_config(EXPERIMENTS_DIR / "e2c.yaml")
+    assert cfg.id == "e2c"
+    assert cfg.description.strip()
+    assert len(cfg.run_specs) == 4
+    assert [r.integrator for r in cfg.run_specs] == ["euler", "euler_cromer", "verlet", "rk4"]
+    for spec in cfg.run_specs:
+        assert spec.scenario == "sun_earth"
+        assert spec.k == pytest.approx(1.2)
+        assert spec.N == 2000
+        assert spec.t_end == TimeHorizon(unit="orbits", value=1.0)
+        assert spec.r_max_factor == 50.0
+        assert spec.output_stride == 1
+
+
+def test_load_e2d_yaml_expands_two_scenarios_and_two_resolutions() -> None:
+    cfg = load_experiment_config(EXPERIMENTS_DIR / "e2d.yaml")
+    assert cfg.id == "e2d"
+    assert cfg.description.strip()
+    assert len(cfg.run_specs) == 22
+
+    sun_runs = [r for r in cfg.run_specs if r.scenario == "sun_earth"]
+    leo_runs = [r for r in cfg.run_specs if r.scenario == "earth_leo"]
+    assert len(sun_runs) == 14
+    assert len(leo_runs) == 8
+    assert sorted({r.k for r in sun_runs if r.k is not None}) == pytest.approx(
+        [0.5, 0.7, 0.9, 1.0, 1.1, 1.2, 1.3]
+    )
+    assert sorted({r.k for r in leo_runs if r.k is not None}) == pytest.approx([1.0, 1.1, 1.2, 1.3])
+    assert {r.N for r in cfg.run_specs} == {2000, 4000}
+
+    for spec in cfg.run_specs:
+        assert spec.integrator == "verlet"
+        assert spec.t_end == TimeHorizon(unit="orbits", value=5.0)
+        assert spec.r_max_factor == 50.0
+
+
 def test_load_config_expands_lists_v0_and_all_time_units(tmp_path: Path) -> None:
     cfg_path = tmp_path / "custom.yaml"
     cfg_path.write_text(

@@ -104,6 +104,76 @@ r_max_factor: 50
     assert "run" in captured.out.lower() or "selesai" in captured.out.lower()
 
 
+def test_cli_smoke_analyze_e2a_to_e2d_and_prints_all_derived_files(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    configs = {
+        "e2a": """\
+id: e2a
+description: Smoke CLI E2a
+scenario: sun_earth
+k: 1.2
+integrator: verlet
+N: 20
+t_end: {orbits: 2}
+r_max_factor: 50
+""",
+        "e2b": """\
+id: e2b
+description: Smoke CLI E2b
+scenario: sun_earth
+k: 1.0
+integrator: verlet
+N: 20
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        "e2c": """\
+id: e2c
+description: Smoke CLI E2c
+scenario: sun_earth
+k: 1.2
+integrator: verlet
+N: 20
+t_end: {orbits: 1}
+r_max_factor: 50
+output_stride: 1
+""",
+        "e2d": """\
+id: e2d
+description: Smoke CLI E2d
+scenario: sun_earth
+k: [0.9, 1.0, 1.1]
+integrator: verlet
+N: [20, 40]
+t_end: {orbits: 2}
+r_max_factor: 50
+""",
+    }
+    data_dir = tmp_path / "data"
+    for exp_id, text in configs.items():
+        cfg = tmp_path / f"{exp_id}_cli.yaml"
+        cfg.write_text(text, encoding="utf-8")
+        assert main(["run", str(cfg), "--data-dir", str(data_dir)]) == 0
+
+    capsys.readouterr()
+    assert main(["analyze", "e2a", "--data-dir", str(data_dir)]) == 0
+    out_e2a = capsys.readouterr().out
+    assert "F3.csv" in out_e2a
+    assert "F10.csv" in out_e2a
+
+    for exp_id, expected_file in (("e2b", "F4.csv"), ("e2c", "F5.csv"), ("e2d", "F6.csv")):
+        assert main(["analyze", exp_id, "--data-dir", str(data_dir)]) == 0
+        out = capsys.readouterr().out
+        assert expected_file in out
+        assert (data_dir / DERIVED_SUBDIR / expected_file).is_file()
+
+    assert (data_dir / DERIVED_SUBDIR / "F3.csv").is_file()
+    assert (data_dir / DERIVED_SUBDIR / "F10.csv").is_file()
+
+
+
 def test_cli_returns_nonzero_on_error_cases(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

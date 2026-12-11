@@ -44,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_parser.add_argument(
         "experiment",
         type=str,
-        help="ID eksperimen yang dianalisis (mis. e1a, e1b) atau 'all'.",
+        help="ID eksperimen yang dianalisis (mis. e1a, e1b, e2a, e2b, e2c, e2d) atau 'all'.",
     )
     analyze_parser.add_argument(
         "--data-dir",
@@ -90,7 +90,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             experiment = cast(str, args.experiment)
             data_dir = cast(Path, args.data_dir)
             results = analyze_experiment(experiment, data_dir=data_dir)
-            outputs = ", ".join(str(res.derived_csv) for res in results)
+            outputs = ", ".join(str(path) for res in results for path in res.derived_files)
             print(f"Selesai menganalisis {len(results)} eksperimen -> {outputs}.")
         elif command == "package":
             data_dir = cast(Path, args.data_dir)
