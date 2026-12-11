@@ -156,26 +156,26 @@ def test_analytic_collision_thresholds_for_earth_leo_and_sun_earth() -> None:
     assert leo_threshold == pytest.approx(0.9846807, rel=1e-6)
     assert leo_threshold < 0.985
 
-    leo_095 = make_initial_condition(EARTH_LEO, k=0.95)
-    assert leo_095.collides_analytically is True
-    assert leo_095.r_p < R_EARTH
+    leo_0_95 = make_initial_condition(EARTH_LEO, k=0.95)
+    assert leo_0_95.collides_analytically is True
+    assert leo_0_95.r_p < R_EARTH
 
-    leo_0984 = make_initial_condition(EARTH_LEO, k=0.984)
-    assert leo_0984.collides_analytically is True
-    assert leo_0984.r_p < R_EARTH
+    leo_0_984 = make_initial_condition(EARTH_LEO, k=0.984)
+    assert leo_0_984.collides_analytically is True
+    assert leo_0_984.r_p < R_EARTH
 
-    leo_0985 = make_initial_condition(EARTH_LEO, k=0.985)
-    assert leo_0985.collides_analytically is False
-    assert leo_0985.r_p >= R_EARTH
+    leo_0_985 = make_initial_condition(EARTH_LEO, k=0.985)
+    assert leo_0_985.collides_analytically is False
+    assert leo_0_985.r_p >= R_EARTH
 
     assert make_initial_condition(EARTH_LEO, k=1.0).collides_analytically is False
 
     sun_threshold = collision_k_threshold(SUN_EARTH)
     assert sun_threshold == pytest.approx(0.096218, rel=1e-4)
 
-    sun_095 = make_initial_condition(SUN_EARTH, k=0.095)
-    assert sun_095.collides_analytically is True
-    assert sun_095.r_p < R_SUN
+    sun_0_095 = make_initial_condition(SUN_EARTH, k=0.095)
+    assert sun_0_095.collides_analytically is True
+    assert sun_0_095.r_p < R_SUN
 
     assert make_initial_condition(SUN_EARTH, k=0.097).collides_analytically is False
     assert make_initial_condition(SUN_EARTH, k=0.5).collides_analytically is False

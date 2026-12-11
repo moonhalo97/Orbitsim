@@ -15,9 +15,6 @@ R_SUN: float = 6.957e8  # m, jejari nominal Matahari (IAU 2015 B3)
 R_EARTH: float = 6.3781e6  # m, jejari ekuator nominal Bumi (IAU 2015 B3)
 LEO_ALTITUDE: float = 400_000.0  # m, ketinggian orbit rendah Bumi (400 km)
 
-SECONDS_PER_MINUTE: float = 60.0
-SECONDS_PER_DAY: float = 86_400.0
-
 
 @dataclass(frozen=True, slots=True)
 class Scenario:
@@ -101,8 +98,6 @@ __all__ = [
     "R_EARTH",
     "R_SUN",
     "SCENARIOS",
-    "SECONDS_PER_DAY",
-    "SECONDS_PER_MINUTE",
     "SUN_EARTH",
     "Scenario",
     "get_scenario",

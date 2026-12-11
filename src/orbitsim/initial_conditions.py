@@ -87,11 +87,11 @@ def make_initial_condition(
         raise ValueError("Tentukan tepat satu antara parameter 'k' atau 'v0'.")
 
     if k is not None:
-        k_val = _validate_positive_finite("k", k)
+        k_val = float(k)
         v0_val = k_to_v0(k_val, resolved)
     else:
         assert v0 is not None
-        v0_val = _validate_positive_finite("v0", v0)
+        v0_val = float(v0)
         k_val = v0_to_k(v0_val, resolved)
 
     GM = resolved.GM
@@ -108,32 +108,28 @@ def make_initial_condition(
         r_a: float | None = None
         T_orbit: float | None = None
         omega = 0.0
-    elif orbit_class == "hyperbolic":
-        k2 = k_val * k_val
-        eps0 = (0.5 * k2 - 1.0) * GM / r0
-        e = k2 - 1.0
-        p = k2 * r0
-        a = r0 / (2.0 - k2)
-        r_p = r0
-        r_a = None
-        T_orbit = None
-        omega = 0.0
     else:
         k2 = k_val * k_val
         eps0 = (0.5 * k2 - 1.0) * GM / r0
         e = abs(k2 - 1.0)
         p = k2 * r0
         a = r0 / (2.0 - k2)
-        r_other = r0 * k2 / (2.0 - k2)
-        if k_val < 1.0:
-            r_p = r_other
-            r_a = r0
-            omega = math.pi
-        else:
+        if orbit_class == "hyperbolic":
             r_p = r0
-            r_a = r_other
+            r_a = None
+            T_orbit = None
             omega = 0.0
-        T_orbit = 2.0 * math.pi * math.sqrt((a**3) / GM)
+        else:
+            r_other = r0 * k2 / (2.0 - k2)
+            if k_val < 1.0:
+                r_p = r_other
+                r_a = r0
+                omega = math.pi
+            else:
+                r_p = r0
+                r_a = r_other
+                omega = 0.0
+            T_orbit = 2.0 * math.pi * math.sqrt((a**3) / GM)
 
     return InitialCondition(
         scenario=resolved,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import overload
 
@@ -25,6 +25,38 @@ class KeplerState:
     y: float
     vx: float
     vy: float
+
+
+def _safeguarded_newton(
+    x0: float,
+    lo: float,
+    hi: float,
+    eval_fn: Callable[[float], tuple[float, float]],
+    *,
+    tol: float,
+    max_iter: int,
+    error_message: str,
+) -> float:
+    """Jalankan iterasi Newton berpagar biseksi pada selang [lo, hi]."""
+    x = x0
+    for _ in range(max_iter):
+        f, fp = eval_fn(x)
+        if f == 0.0:
+            return x
+        if f < 0.0:
+            lo = x
+        else:
+            hi = x
+
+        x_next = x - f / fp
+        if x_next <= lo or x_next >= hi:
+            x_next = 0.5 * (lo + hi)
+
+        step = abs(x_next - x)
+        x = x_next
+        if step <= max(tol, 4.0 * _EPS) * abs(x) or (hi - lo) <= 4.0 * _EPS * abs(x):
+            return x
+    raise RuntimeError(error_message)
 
 
 def _sin_minus_linear_small(x: float) -> float:
@@ -74,39 +106,25 @@ def solve_kepler_elliptic(
     if M_pos == math.pi:
         return shift + sign * math.pi
 
-    # Tebakan awal sesuai PRD §6.1: pi bila e > 0,8, selainnya M
-    E_pos = math.pi if e > 0.8 else M_pos
-    lo = 0.0
-    hi = math.pi
-
-    for _ in range(max_iter):
+    def _eval_elliptic(E_pos: float) -> tuple[float, float]:
         if abs(E_pos) < 0.05:
             f = (1.0 - e) * E_pos + e * _sin_minus_linear_small(E_pos) - M_pos
         else:
             f = E_pos - e * math.sin(E_pos) - M_pos
-
-        if f == 0.0:
-            break
-        if f < 0.0:
-            lo = E_pos
-        else:
-            hi = E_pos
-
         sin_half = math.sin(0.5 * E_pos)
         fp = (1.0 - e) + 2.0 * e * (sin_half * sin_half)
-        delta = f / fp
-        E_next = E_pos - delta
-        if E_next <= lo or E_next >= hi:
-            E_next = 0.5 * (lo + hi)
+        return f, fp
 
-        step = abs(E_next - E_pos)
-        E_pos = E_next
-        if step <= max(tol, 4.0 * _EPS) * abs(E_pos) or (hi - lo) <= 4.0 * _EPS * abs(E_pos):
-            break
-    else:
-        raise RuntimeError(
-            f"Iterasi Newton Kepler elips tidak konvergen untuk M={M!r}, e={e!r}."
-        )
+    # Tebakan awal sesuai PRD §6.1: pi bila e > 0,8, selainnya M
+    E_pos = _safeguarded_newton(
+        math.pi if e > 0.8 else M_pos,
+        0.0,
+        math.pi,
+        _eval_elliptic,
+        tol=tol,
+        max_iter=max_iter,
+        error_message=f"Iterasi Newton Kepler elips tidak konvergen untuk M={M!r}, e={e!r}.",
+    )
 
     return shift + sign * E_pos
 
@@ -140,38 +158,28 @@ def solve_kepler_hyperbolic(
 
     # Batas atas teoretis yang dijamin tidak lebih kecil dari akar untuk M_pos > 0
     upper = min(math.asinh(M_pos / (e - 1.0)), math.cbrt(6.0 * M_pos / e))
-    lo = 0.0
-    hi = upper
-    H_pos = min(upper, math.log(2.0 * M_pos / e + 1.8)) if M_pos >= 1.0 else upper
+    H0 = min(upper, math.log(2.0 * M_pos / e + 1.8)) if M_pos >= 1.0 else upper
 
-    for _ in range(max_iter):
+    def _eval_hyperbolic(H_pos: float) -> tuple[float, float]:
         if abs(H_pos) < 0.05:
             f = (e - 1.0) * H_pos + e * _sinh_minus_linear_small(H_pos) - M_pos
         else:
             f = e * math.sinh(H_pos) - H_pos - M_pos
-
-        if f == 0.0:
-            break
-        if f < 0.0:
-            lo = H_pos
-        else:
-            hi = H_pos
-
         sinh_half = math.sinh(0.5 * H_pos)
         fp = (e - 1.0) + 2.0 * e * (sinh_half * sinh_half)
-        delta = f / fp
-        H_next = H_pos - delta
-        if H_next <= lo or H_next >= hi:
-            H_next = 0.5 * (lo + hi)
+        return f, fp
 
-        step = abs(H_next - H_pos)
-        H_pos = H_next
-        if step <= max(tol, 4.0 * _EPS) * abs(H_pos) or (hi - lo) <= 4.0 * _EPS * abs(H_pos):
-            break
-    else:
-        raise RuntimeError(
+    H_pos = _safeguarded_newton(
+        H0,
+        0.0,
+        upper,
+        _eval_hyperbolic,
+        tol=tol,
+        max_iter=max_iter,
+        error_message=(
             f"Iterasi Newton Kepler hiperbola tidak konvergen untuk M_h={M_h!r}, e={e!r}."
-        )
+        ),
+    )
 
     return sign * H_pos
 

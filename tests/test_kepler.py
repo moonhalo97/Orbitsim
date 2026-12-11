@@ -1,4 +1,4 @@
-"""Pengujian Seam 1b: tolok ukur analitik Kepler sebagai oracle independen."""
+"""Pengujian tolok ukur analitik Kepler secara mandiri."""
 
 from __future__ import annotations
 
