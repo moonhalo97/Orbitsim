@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from orbitsim.initial_conditions import InitialCondition, OrbitClass, make_initi
 from orbitsim.integrators import IntegratorName
 from orbitsim.io import (
     DERIVED_SUBDIR,
+    METADATA_FILENAME,
     RawRun,
     RunMetadata,
     TerminationReason,
@@ -35,6 +37,7 @@ CIRCULAR_TOL: float = 1e-2
 E2B_CONIC_TARGET: float = 1e-3
 E2B_OSCULATING_TARGET: float = 1e-3
 KEPLER2_SECTOR_COUNT: int = 12
+_E2B_SOURCE_EXPERIMENTS: tuple[str, ...] = ("e2b", "e1a", "e3a")
 
 F1_FILENAME: str = "F1.csv"
 F2_FILENAME: str = "F2.csv"
@@ -1046,27 +1049,21 @@ def analyze_e2a(*, data_dir: Path | str = Path("data")) -> E2aAnalysisResult:
     )
 
 
-def _select_e2b_runs(
-    root: Path,
-    source_experiments: Sequence[str] | None,
-) -> list[RawRun]:
-    if source_experiments is not None:
-        candidates = tuple(source_experiments)
-    elif list_runs(data_dir=root, experiment="e2b"):
-        candidates = ("e2b",)
-    else:
-        candidates = ("e1a", "e3a")
+def _is_bound_noncollision_orbit(orbit_class: object, termination_reason: object) -> bool:
+    return orbit_class in {"circular", "elliptic"} and termination_reason != "collision"
 
+
+def _select_e2b_runs(root: Path) -> list[RawRun]:
     seen: set[tuple[str, str, IntegratorName, int]] = set()
     selected: list[RawRun] = []
 
-    for exp_id in candidates:
+    for exp_id in _E2B_SOURCE_EXPERIMENTS:
         for run_dir in list_runs(data_dir=root, experiment=exp_id):
             run = read_run(run_dir)
             meta = run.metadata
-            if meta.analytic.orbit_class not in {"circular", "elliptic"}:
-                continue
-            if meta.termination_reason == "collision":
+            if not _is_bound_noncollision_orbit(
+                meta.analytic.orbit_class, meta.termination_reason
+            ):
                 continue
             dedup_key = (meta.scenario, format_k_token(meta.k), meta.integrator, meta.N)
             if dedup_key in seen:
@@ -1075,7 +1072,7 @@ def _select_e2b_runs(
             selected.append(run)
 
     if not selected:
-        joined = ", ".join(candidates)
+        joined = ", ".join(_E2B_SOURCE_EXPERIMENTS)
         raise FileNotFoundError(
             f"Tidak ditemukan data mentah orbit terikat non-tumbukan untuk E2b "
             f"(sumber: {joined}) di {root / 'runs'}."
@@ -1092,14 +1089,10 @@ def _select_e2b_runs(
     return selected
 
 
-def analyze_e2b(
-    *,
-    data_dir: Path | str = Path("data"),
-    source_experiments: Sequence[str] | None = None,
-) -> E2bAnalysisResult:
+def analyze_e2b(*, data_dir: Path | str = Path("data")) -> E2bAnalysisResult:
     """Analisis Hukum Kepler I (E2b) pada orbit terikat dan tulis F4.csv."""
     root = Path(data_dir)
-    raw_runs = _select_e2b_runs(root, source_experiments)
+    raw_runs = _select_e2b_runs(root)
 
     derived_dir = root / DERIVED_SUBDIR
     derived_dir.mkdir(parents=True, exist_ok=True)
@@ -1271,6 +1264,13 @@ def _validate_unit_stride_run(run: RawRun) -> None:
         )
 
 
+def _swept_sector_areas(
+    x: npt.NDArray[np.float64],
+    y: npt.NDArray[np.float64],
+) -> npt.NDArray[np.float64]:
+    return np.asarray(0.5 * np.abs(x[:-1] * y[1:] - x[1:] * y[:-1]), dtype=np.float64)
+
+
 def compute_sector_velocities(
     run: RawRun,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]]:
@@ -1281,7 +1281,7 @@ def compute_sector_velocities(
     if not (math.isfinite(h0_half) and h0_half > 0.0):
         raise ValueError(f"Nilai acuan h0/2 harus positif berhingga, diterima {h0_half!r}.")
 
-    areas = 0.5 * np.abs(run.x[:-1] * run.y[1:] - run.x[1:] * run.y[:-1])
+    areas = _swept_sector_areas(run.x, run.y)
     # Bagi dengan meta.dt_s (bukan np.diff(run.t)) agar bebas pembatalan angka di t besar
     dA_dt = np.asarray(areas / meta.dt_s, dtype=np.float64)
     t_mid = np.asarray(0.5 * (run.t[:-1] + run.t[1:]), dtype=np.float64)
@@ -1338,16 +1338,16 @@ def compute_equal_time_sectors(
 
         idx_start = int(np.searchsorted(run.t, t_a, side="right"))
         idx_end = int(np.searchsorted(run.t, t_b, side="left"))
-        pts: list[tuple[float, float]] = [p_a]
-        for idx in range(idx_start, idx_end):
-            pts.append((float(run.x[idx]), float(run.y[idx])))
-        pts.append(p_b)
-
-        area = 0.0
-        for m in range(len(pts) - 1):
-            x0, y0 = pts[m]
-            x1, y1 = pts[m + 1]
-            area += 0.5 * abs(x0 * y1 - x1 * y0)
+        pts_x = [p_a[0], *(float(run.x[idx]) for idx in range(idx_start, idx_end)), p_b[0]]
+        pts_y = [p_a[1], *(float(run.y[idx]) for idx in range(idx_start, idx_end)), p_b[1]]
+        area = float(
+            np.sum(
+                _swept_sector_areas(
+                    np.asarray(pts_x, dtype=np.float64),
+                    np.asarray(pts_y, dtype=np.float64),
+                )
+            )
+        )
 
         rel_err = (area - area_analytic) / area_analytic
         sectors.append(
@@ -1721,6 +1721,12 @@ def analyze_e2d(*, data_dir: Path | str = Path("data")) -> E2dAnalysisResult:
 
     for scen_name in sorted_scenarios:
         scen_pts = points_by_scenario[scen_name]
+        integrators_in_scenario = sorted({pt.integrator for pt in scen_pts})
+        if len(integrators_in_scenario) > 1:
+            raise ValueError(
+                f"Regresi Hukum Kepler III pada skenario {scen_name!r} tidak boleh mencampur "
+                f"beberapa integrator ({', '.join(integrators_in_scenario)})."
+            )
         if len(scen_pts) < 3:
             raise ValueError(
                 f"Regresi Hukum Kepler III pada skenario {scen_name!r} membutuhkan minimal 3 orbit, "
@@ -1839,14 +1845,17 @@ def _run_e2d(data_dir: Path) -> AnalysisResult:
 
 
 def _has_e2b_inputs(root: Path) -> bool:
-    candidates = ("e2b",) if list_runs(data_dir=root, experiment="e2b") else ("e1a", "e3a")
-    for exp_id in candidates:
+    for exp_id in _E2B_SOURCE_EXPERIMENTS:
         for run_dir in list_runs(data_dir=root, experiment=exp_id):
-            meta = read_run(run_dir).metadata
-            if (
-                meta.analytic.orbit_class in {"circular", "elliptic"}
-                and meta.termination_reason != "collision"
-            ):
+            meta_path = run_dir / METADATA_FILENAME
+            if not meta_path.is_file():
+                continue
+            raw_meta: object = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_meta, dict):
+                continue
+            analytic = raw_meta.get("analytic")
+            orbit_class = analytic.get("orbit_class") if isinstance(analytic, dict) else None
+            if _is_bound_noncollision_orbit(orbit_class, raw_meta.get("termination_reason")):
                 return True
     return False
 

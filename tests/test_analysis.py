@@ -1,4 +1,4 @@
-"""Pengujian Seam 2 untuk tahap analisis dari data mentah saja (F1 dan F2)."""
+"""Pengujian Seam 2 untuk tahap analisis dari data mentah saja (F1–F6 dan F10)."""
 
 from __future__ import annotations
 
@@ -433,6 +433,29 @@ runs:
     assert by_k[0.9].source_experiment == "e3a"
     assert by_k[1.0].source_experiment == "e1a"
 
+    # Jika sebagian run e2b ada, e2b diprioritaskan dan run e1a/e3a yang belum ada tetap digabung
+    cfg_e2b_partial = tmp_path / "e2b_partial.yaml"
+    cfg_e2b_partial.write_text(
+        """\
+id: e2b
+description: Sebagian E2b untuk uji penggabungan
+scenario: sun_earth
+k: 1.0
+integrator: verlet
+N: 200
+t_end: {orbits: 1}
+r_max_factor: 20
+""",
+        encoding="utf-8",
+    )
+    run_experiment(cfg_e2b_partial, data_dir=data_dir)
+    merged = analyze_e2b(data_dir=data_dir)
+    merged_by_k = {round(r.k, 3): r for r in merged.runs}
+    assert set(merged_by_k.keys()) == {0.7, 0.9, 1.0}
+    assert merged_by_k[1.0].source_experiment == "e2b"
+    assert merged_by_k[0.7].source_experiment == "e1a"
+    assert merged_by_k[0.9].source_experiment == "e3a"
+
 
 def test_e2c_rejects_non_unit_output_stride(tmp_path: Path) -> None:
     cfg_bad = tmp_path / "e2c_bad_stride.yaml"
@@ -540,18 +563,18 @@ output_stride: 1
 
 
 def test_find_positive_x_upward_crossings_and_measure_orbital_period() -> None:
-    T_true = 13.7
+    period_true = 13.7
     t = np.linspace(0.0, 50.0, 1001, dtype=np.float64)
 
     for phi in (0.0, 0.4):
-        angles = 2.0 * math.pi * t / T_true + phi
+        angles = 2.0 * math.pi * t / period_true + phi
         x = np.cos(angles)
         y = np.sin(angles)
         crossings = find_positive_x_upward_crossings(t, x, y)
         period, n_cross = measure_orbital_period(t, x, y)
         assert n_cross == crossings.size
         assert n_cross >= 3
-        assert abs(period - T_true) < 1e-3
+        assert abs(period - period_true) < 1e-3
 
     # Tepat menyentuh nol saat melintas ke atas (tanpa duplikasi) dan sentuhan tangensial diabaikan
     t_exact = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
@@ -660,6 +683,26 @@ r_max_factor: 50
     run_experiment(cfg_single_n, data_dir=single_dir)
     with pytest.raises(ValueError, match="Richardson"):
         analyze_e2d(data_dir=single_dir)
+
+    # Campuran beberapa integrator dalam satu skenario tidak boleh digabung menjadi satu regresi
+    cfg_mixed = tmp_path / "e2d_mixed.yaml"
+    cfg_mixed.write_text(
+        """\
+id: e2d
+description: E2d campuran dua integrator
+scenario: sun_earth
+k: [0.9, 1.0, 1.1]
+integrators: [verlet, rk4]
+N: [20, 40]
+t_end: {orbits: 2}
+r_max_factor: 50
+""",
+        encoding="utf-8",
+    )
+    mixed_dir = tmp_path / "mixed_int"
+    run_experiment(cfg_mixed, data_dir=mixed_dir)
+    with pytest.raises(ValueError, match="integrator"):
+        analyze_e2d(data_dir=mixed_dir)
 
 
 def test_supported_experiments_and_analyze_all_includes_e2_and_e2b_fallback(tmp_path: Path) -> None:
