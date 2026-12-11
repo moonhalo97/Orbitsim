@@ -29,7 +29,7 @@ class IntegratorSpec:
 
 
 def euler_step(x: Vec2, v: Vec2, dt: float, accel: AccelFn) -> tuple[Vec2, Vec2]:
-    """Majukan keadaan satu langkah memakai metode Euler eksplisit (orde 1)."""
+    """Majukan keadaan satu langkah memakai integrator Euler eksplisit (orde 1)."""
     rx, ry = x
     vx, vy = v
     ax, ay = accel(x)
@@ -39,7 +39,7 @@ def euler_step(x: Vec2, v: Vec2, dt: float, accel: AccelFn) -> tuple[Vec2, Vec2]
 
 
 def euler_cromer_step(x: Vec2, v: Vec2, dt: float, accel: AccelFn) -> tuple[Vec2, Vec2]:
-    """Majukan keadaan satu langkah memakai metode Euler-Cromer (orde 1, simplektik)."""
+    """Majukan keadaan satu langkah memakai integrator Euler-Cromer (orde 1, simplektik)."""
     rx, ry = x
     vx, vy = v
     ax, ay = accel(x)
@@ -50,7 +50,7 @@ def euler_cromer_step(x: Vec2, v: Vec2, dt: float, accel: AccelFn) -> tuple[Vec2
 
 
 def verlet_step(x: Vec2, v: Vec2, dt: float, accel: AccelFn) -> tuple[Vec2, Vec2]:
-    """Majukan keadaan satu langkah memakai metode Velocity Verlet (orde 2, simplektik)."""
+    """Majukan keadaan satu langkah memakai integrator Velocity Verlet (orde 2, simplektik)."""
     rx, ry = x
     vx, vy = v
     half_dt = 0.5 * dt
@@ -64,7 +64,7 @@ def verlet_step(x: Vec2, v: Vec2, dt: float, accel: AccelFn) -> tuple[Vec2, Vec2
 
 
 def rk4_step(x: Vec2, v: Vec2, dt: float, accel: AccelFn) -> tuple[Vec2, Vec2]:
-    """Majukan keadaan satu langkah memakai Runge-Kutta klasik orde 4 (RK4)."""
+    """Majukan keadaan satu langkah memakai integrator Runge-Kutta klasik orde 4 (RK4)."""
     rx, ry = x
     vx, vy = v
     half_dt = 0.5 * dt

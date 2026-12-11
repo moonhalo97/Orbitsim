@@ -241,7 +241,12 @@ def test_seam_1a_mini_convergence_elliptic_endpoint_global_error(
     n_values: tuple[int, ...],
     orbits: float,
 ) -> None:
-    """Uji konvergensi galat global akhir |r_num(t_stop) - r_ana(t_stop)| / |a| untuk elips."""
+    """Uji konvergensi galat global akhir |r_num(t_stop) - r_ana(t_stop)| / |a| untuk elips.
+
+    Catatan: pada tepat 1 T_orbit dari apsis, Euler-Cromer berkonjugasi dengan Verlet
+    sehingga galat akhir mengalami superkonvergensi (p ~ 2); orde global 1-nya diuji di
+    0.5 T_orbit, maksimum sepanjang 1 T_orbit, dan lintasan hiperbola.
+    """
     ic = make_initial_condition(SUN_EARTH, k=1.2)
     a_abs = abs(ic.a)
     dts: list[float] = []

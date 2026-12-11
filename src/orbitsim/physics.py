@@ -36,6 +36,20 @@ def _validate_finite_scalar(name: str, value: float) -> float:
     return val
 
 
+def _validate_state_scalars(
+    x: float,
+    y: float,
+    vx: float,
+    vy: float,
+) -> tuple[float, float, float, float]:
+    return (
+        _validate_finite_scalar("x", x),
+        _validate_finite_scalar("y", y),
+        _validate_finite_scalar("vx", vx),
+        _validate_finite_scalar("vy", vy),
+    )
+
+
 def _as_validated_state_arrays(
     x: npt.NDArray[np.float64] | Sequence[float] | float,
     y: npt.NDArray[np.float64] | Sequence[float] | float,
@@ -74,8 +88,8 @@ def central_acceleration(position: Vec2, GM: float) -> Vec2:
     r = math.hypot(rx, ry)
     if r == 0.0:
         raise ValueError("Jarak benda uji ke benda pusat tidak boleh nol (r = 0).")
-    inv_r3 = -gm_val / (r * r * r)
-    return (inv_r3 * rx, inv_r3 * ry)
+    neg_gm_over_r3 = -gm_val / (r * r * r)
+    return (neg_gm_over_r3 * rx, neg_gm_over_r3 * ry)
 
 
 def make_gravity_accel(GM: float) -> Callable[[Vec2], Vec2]:
@@ -88,8 +102,8 @@ def make_gravity_accel(GM: float) -> Callable[[Vec2], Vec2]:
         r = hypot(rx, ry)
         if r == 0.0:
             raise ValueError("Jarak benda uji ke benda pusat tidak boleh nol (r = 0).")
-        inv_r3 = neg_gm / (r * r * r)
-        return (inv_r3 * rx, inv_r3 * ry)
+        neg_gm_over_r3 = neg_gm / (r * r * r)
+        return (neg_gm_over_r3 * rx, neg_gm_over_r3 * ry)
 
     return _accel
 
@@ -130,10 +144,9 @@ def specific_energy(
         and isinstance(vx, (int, float, np.floating))
         and isinstance(vy, (int, float, np.floating))
     ):
-        rx = _validate_finite_scalar("x", float(x))
-        ry = _validate_finite_scalar("y", float(y))
-        vx_val = _validate_finite_scalar("vx", float(vx))
-        vy_val = _validate_finite_scalar("vy", float(vy))
+        rx, ry, vx_val, vy_val = _validate_state_scalars(
+            float(x), float(y), float(vx), float(vy)
+        )
         r = math.hypot(rx, ry)
         if r == 0.0:
             raise ValueError("Jarak benda uji ke benda pusat tidak boleh nol (r = 0).")
@@ -180,10 +193,9 @@ def specific_angular_momentum(
         and isinstance(vx, (int, float, np.floating))
         and isinstance(vy, (int, float, np.floating))
     ):
-        rx = _validate_finite_scalar("x", float(x))
-        ry = _validate_finite_scalar("y", float(y))
-        vx_val = _validate_finite_scalar("vx", float(vx))
-        vy_val = _validate_finite_scalar("vy", float(vy))
+        rx, ry, vx_val, vy_val = _validate_state_scalars(
+            float(x), float(y), float(vx), float(vy)
+        )
         return rx * vy_val - ry * vx_val
 
     x_arr, y_arr, vx_arr, vy_arr = _as_validated_state_arrays(x, y, vx, vy)
@@ -199,10 +211,7 @@ def osculating_elements(
 ) -> OsculatingElements:
     """Hitung elemen oskulasi sesaat (a, e, p) untuk satu keadaan benda uji."""
     gm_val = _validate_gm(GM)
-    rx = _validate_finite_scalar("x", x)
-    ry = _validate_finite_scalar("y", y)
-    vx_val = _validate_finite_scalar("vx", vx)
-    vy_val = _validate_finite_scalar("vy", vy)
+    rx, ry, vx_val, vy_val = _validate_state_scalars(x, y, vx, vy)
 
     r = math.hypot(rx, ry)
     if r == 0.0:
