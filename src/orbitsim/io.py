@@ -168,7 +168,7 @@ def get_git_provenance(repo_dir: Path | str | None = None) -> tuple[str, bool]:
         probed = _probe_git_dir(Path(repo_dir))
         return probed if probed is not None else ("unknown", False)
 
-    for candidate in (Path.cwd(), Path(__file__).resolve().parents[2]):
+    for candidate in (Path(__file__).resolve().parents[2], Path.cwd()):
         probed = _probe_git_dir(candidate)
         if probed is not None:
             return probed

@@ -203,10 +203,20 @@ def test_read_run_rejects_analytic_or_extra_columns_in_csv(tmp_path: Path) -> No
         read_run(tmp_path / "runs" / meta.run_id)
 
 
-def test_git_provenance_reports_commit_in_repository() -> None:
+def test_git_provenance_reports_commit_in_repository(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     commit, dirty = get_git_provenance()
     assert re.fullmatch(r"[0-9a-f]{40}", commit) is not None
     assert isinstance(dirty, bool)
+
+    # Meskipun dipanggil dari direktori luar repo, commit paket orbitsim tetap tercatat
+    monkeypatch.chdir(tmp_path)
+    commit_from_tmp, _ = get_git_provenance()
+    assert commit_from_tmp == commit
+
+    assert get_git_provenance(tmp_path) == ("unknown", False)
 
 
 def test_list_runs_and_package_raw_dataset(tmp_path: Path) -> None:

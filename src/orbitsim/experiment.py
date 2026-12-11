@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
@@ -17,6 +18,7 @@ from orbitsim.simulate import simulate
 
 HorizonUnit = Literal["orbits", "ref_periods", "seconds"]
 
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ALLOWED_HORIZON_UNITS: frozenset[str] = frozenset({"orbits", "ref_periods", "seconds"})
 _ALLOWED_BLOCK_KEYS: frozenset[str] = frozenset(
     {
@@ -326,8 +328,10 @@ def load_experiment_config(config_path: Path | str) -> ExperimentConfig:
 
     exp_id = _require_nonempty_str(root, "id", f"konfigurasi ({path})")
     description = _require_nonempty_str(root, "description", f"konfigurasi ({path})")
-    # Pastikan id aman dipakai sebagai prefiks run_id
-    make_run_id(exp_id, "sun_earth", 1.0, DEFAULT_INTEGRATOR, 1)
+    if not _SAFE_ID_RE.fullmatch(exp_id):
+        raise ValueError(
+            f"ID eksperimen harus hanya memuat [A-Za-z0-9_-], diterima {exp_id!r}."
+        )
 
     seen_run_ids: set[str] = set()
     specs: list[RunSpec] = []

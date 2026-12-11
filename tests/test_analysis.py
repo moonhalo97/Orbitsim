@@ -172,19 +172,24 @@ def test_e1b_pipeline_produces_f2_derived_csv_and_satisfies_criteria(tmp_path: P
     verlet = by_int["verlet"]
     rk4 = by_int["rk4"]
 
-    # Euler eksplisit kehilangan kekekalan energi positif > 10x maks |δε| Verlet
+    # Euler eksplisit kehilangan kekekalan energi positif > 10x maks |δε| Verlet dan menyimpang keluar
     assert euler.final_rel_eps_err > 0.0
     assert euler.final_rel_eps_err > 10.0 * verlet.max_abs_rel_eps_err
+    assert euler.is_radially_closed is False
+    assert euler.max_r_over_r0 > 5.0
 
-    # Verlet dan Euler-Cromer tetap terikat (tertutup berpresesi) dan mengekalkan h
+    # Verlet dan Euler-Cromer tetap tertutup (berpresesi pada jangkauan radial tetap) dan mengekalkan h
     for sym in (verlet, euler_cromer):
         assert sym.is_bound_throughout is True
+        assert sym.is_radially_closed is True
         assert sym.max_abs_rel_h_err < 1e-12
         assert sym.max_abs_rel_eps_err < 0.1 * euler.final_rel_eps_err
+        assert sym.max_pos_err_over_a > 1e-2
 
-    # RK4 paling mendekati tolok ukur analitik
+    # RK4 tetap tertutup dan paling mendekati tolok ukur analitik
     assert rk4.is_bound_throughout is True
-    assert rk4.max_pos_err_over_a < 1e-2
+    assert rk4.is_radially_closed is True
+    assert rk4.max_pos_err_over_a < 1e-3
     assert rk4.max_pos_err_over_a < verlet.max_pos_err_over_a
     assert rk4.max_pos_err_over_a < euler_cromer.max_pos_err_over_a
     assert rk4.max_abs_rel_eps_err < verlet.max_abs_rel_eps_err

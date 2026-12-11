@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 import numpy.typing as npt
@@ -126,7 +128,10 @@ class E1bRunSummary:
     max_abs_rel_h_err: float
     max_pos_err_over_a: float
     final_pos_err_over_a: float
+    min_r_over_r0: float
+    max_r_over_r0: float
     is_bound_throughout: bool
+    is_radially_closed: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,7 +182,9 @@ def relative_angular_momentum_error(
 ) -> npt.NDArray[np.float64]:
     """Hitung galat momentum sudut spesifik relatif δh(t) = (h(t) - h0) / h0."""
     if not (math.isfinite(h0) and h0 != 0.0):
-        raise ValueError(f"Momentum sudut awal h0 harus berhingga dan bukan nol, diterima {h0!r}.")
+        raise ValueError(
+            f"Momentum sudut spesifik awal h0 harus berhingga dan bukan nol, diterima {h0!r}."
+        )
     h_arr = np.asarray(h, dtype=np.float64)
     return np.asarray((h_arr - h0) / h0, dtype=np.float64)
 
@@ -259,6 +266,31 @@ def _load_experiment_runs(data_dir: Path, experiment: str) -> list[RawRun]:
     return [read_run(run_dir) for run_dir in run_dirs]
 
 
+@dataclass(frozen=True, slots=True)
+class _ConservationSeries:
+    r: npt.NDArray[np.float64]
+    eps: npt.NDArray[np.float64]
+    h: npt.NDArray[np.float64]
+    rel_eps: npt.NDArray[np.float64]
+    rel_h: npt.NDArray[np.float64]
+
+
+def _compute_conservation_series(run: RawRun) -> _ConservationSeries:
+    meta = run.metadata
+    r_arr = np.hypot(run.x, run.y)
+    eps_arr = specific_energy(run.x, run.y, run.vx, run.vy, meta.GM)
+    h_arr = specific_angular_momentum(run.x, run.y, run.vx, run.vy)
+    rel_eps = relative_energy_error(
+        eps_arr,
+        meta.analytic.eps0,
+        GM=meta.GM,
+        r0=meta.r0,
+        orbit_class=meta.analytic.orbit_class,
+    )
+    rel_h = relative_angular_momentum_error(h_arr, meta.analytic.h0)
+    return _ConservationSeries(r=r_arr, eps=eps_arr, h=h_arr, rel_eps=rel_eps, rel_h=rel_h)
+
+
 def analyze_e1a(*, data_dir: Path | str = Path("data")) -> E1aAnalysisResult:
     """Analisis eksperimen E1a dari data mentah dan tulis data turunan F1.csv."""
     root = Path(data_dir)
@@ -282,17 +314,7 @@ def analyze_e1a(*, data_dir: Path | str = Path("data")) -> E1aAnalysisResult:
 
         for run in raw_runs:
             meta = run.metadata
-            r_arr = np.hypot(run.x, run.y)
-            eps_arr = specific_energy(run.x, run.y, run.vx, run.vy, meta.GM)
-            h_arr = specific_angular_momentum(run.x, run.y, run.vx, run.vy)
-            rel_eps = relative_energy_error(
-                eps_arr,
-                meta.analytic.eps0,
-                GM=meta.GM,
-                r0=meta.r0,
-                orbit_class=meta.analytic.orbit_class,
-            )
-            rel_h = relative_angular_momentum_error(h_arr, meta.analytic.h0)
+            series = _compute_conservation_series(run)
             orbit_num, parabolic_sensitive = classify_trajectory_numeric(run)
             closure_err = closure_error_at_orbit(run)
 
@@ -318,11 +340,11 @@ def analyze_e1a(*, data_dir: Path | str = Path("data")) -> E1aAnalysisResult:
                     _fmt_float(float(run.t[idx])),
                     _fmt_float(float(run.x[idx])),
                     _fmt_float(float(run.y[idx])),
-                    _fmt_float(float(r_arr[idx])),
-                    _fmt_float(float(eps_arr[idx])),
-                    _fmt_float(float(rel_eps[idx])),
-                    _fmt_float(float(h_arr[idx])),
-                    _fmt_float(float(rel_h[idx])),
+                    _fmt_float(float(series.r[idx])),
+                    _fmt_float(float(series.eps[idx])),
+                    _fmt_float(float(series.rel_eps[idx])),
+                    _fmt_float(float(series.h[idx])),
+                    _fmt_float(float(series.rel_h[idx])),
                     closure_str,
                     meta.git_commit,
                 )
@@ -341,9 +363,9 @@ def analyze_e1a(*, data_dir: Path | str = Path("data")) -> E1aAnalysisResult:
                     parabolic_sensitive=parabolic_sensitive,
                     termination_reason=meta.termination_reason,
                     closure_err_over_r0=closure_err,
-                    max_abs_rel_eps_err=float(np.max(np.abs(rel_eps))),
-                    max_abs_rel_h_err=float(np.max(np.abs(rel_h))),
-                    final_eps=float(eps_arr[-1]),
+                    max_abs_rel_eps_err=float(np.max(np.abs(series.rel_eps))),
+                    max_abs_rel_h_err=float(np.max(np.abs(series.rel_h))),
+                    final_eps=float(series.eps[-1]),
                 )
             )
 
@@ -381,21 +403,10 @@ def analyze_e1b(*, data_dir: Path | str = Path("data")) -> E1bAnalysisResult:
             )
             ic = make_initial_condition(scenario, k=meta.k)
             x_ana, y_ana, _, _ = analytic_states(ic, run.t)
-            r_arr = np.hypot(run.x, run.y)
+            series = _compute_conservation_series(run)
 
             a_scale = abs(ic.a) if math.isfinite(ic.a) else meta.r0
             pos_err_over_a = np.hypot(run.x - x_ana, run.y - y_ana) / a_scale
-
-            eps_arr = specific_energy(run.x, run.y, run.vx, run.vy, meta.GM)
-            h_arr = specific_angular_momentum(run.x, run.y, run.vx, run.vy)
-            rel_eps = relative_energy_error(
-                eps_arr,
-                meta.analytic.eps0,
-                GM=meta.GM,
-                r0=meta.r0,
-                orbit_class=meta.analytic.orbit_class,
-            )
-            rel_h = relative_angular_momentum_error(h_arr, meta.analytic.h0)
 
             k_str = _fmt_float(meta.k)
             r0_str = _fmt_float(meta.r0)
@@ -418,17 +429,29 @@ def analyze_e1b(*, data_dir: Path | str = Path("data")) -> E1bAnalysisResult:
                     _fmt_float(float(run.y[idx])),
                     _fmt_float(float(x_ana[idx])),
                     _fmt_float(float(y_ana[idx])),
-                    _fmt_float(float(r_arr[idx])),
+                    _fmt_float(float(series.r[idx])),
                     _fmt_float(float(pos_err_over_a[idx])),
-                    _fmt_float(float(eps_arr[idx])),
-                    _fmt_float(float(rel_eps[idx])),
-                    _fmt_float(float(h_arr[idx])),
-                    _fmt_float(float(rel_h[idx])),
+                    _fmt_float(float(series.eps[idx])),
+                    _fmt_float(float(series.rel_eps[idx])),
+                    _fmt_float(float(series.h[idx])),
+                    _fmt_float(float(series.rel_h[idx])),
                     meta.git_commit,
                 )
                 fh.write(",".join(row) + "\n")
 
-            is_bound = meta.termination_reason == "t_end" and bool(np.all(eps_arr < 0.0))
+            min_r_over_r0 = float(np.min(series.r) / meta.r0)
+            max_r_over_r0 = float(np.max(series.r) / meta.r0)
+            is_bound = meta.termination_reason == "t_end" and bool(np.all(series.eps < 0.0))
+            if is_bound and ic.r_a is not None:
+                rp_over_r0 = ic.r_p / meta.r0
+                ra_over_r0 = ic.r_a / meta.r0
+                is_radially_closed = (
+                    abs(min_r_over_r0 - rp_over_r0) < 0.05
+                    and abs(max_r_over_r0 - ra_over_r0) < 0.05
+                )
+            else:
+                is_radially_closed = False
+
             summaries.append(
                 E1bRunSummary(
                     run_id=meta.run_id,
@@ -437,19 +460,37 @@ def analyze_e1b(*, data_dir: Path | str = Path("data")) -> E1bAnalysisResult:
                     integrator=meta.integrator,
                     N=meta.N,
                     termination_reason=meta.termination_reason,
-                    final_rel_eps_err=float(rel_eps[-1]),
-                    max_abs_rel_eps_err=float(np.max(np.abs(rel_eps))),
-                    max_abs_rel_h_err=float(np.max(np.abs(rel_h))),
+                    final_rel_eps_err=float(series.rel_eps[-1]),
+                    max_abs_rel_eps_err=float(np.max(np.abs(series.rel_eps))),
+                    max_abs_rel_h_err=float(np.max(np.abs(series.rel_h))),
                     max_pos_err_over_a=float(np.max(pos_err_over_a)),
                     final_pos_err_over_a=float(pos_err_over_a[-1]),
+                    min_r_over_r0=min_r_over_r0,
+                    max_r_over_r0=max_r_over_r0,
                     is_bound_throughout=is_bound,
+                    is_radially_closed=is_radially_closed,
                 )
             )
 
     return E1bAnalysisResult(experiment="e1b", derived_csv=out_csv, runs=tuple(summaries))
 
 
-SUPPORTED_EXPERIMENTS: tuple[str, ...] = ("e1a", "e1b")
+def _run_e1a(data_dir: Path) -> AnalysisResult:
+    return analyze_e1a(data_dir=data_dir)
+
+
+def _run_e1b(data_dir: Path) -> AnalysisResult:
+    return analyze_e1b(data_dir=data_dir)
+
+
+_ANALYZERS: Mapping[str, Callable[[Path], AnalysisResult]] = MappingProxyType(
+    {
+        "e1a": _run_e1a,
+        "e1b": _run_e1b,
+    }
+)
+
+SUPPORTED_EXPERIMENTS: tuple[str, ...] = tuple(_ANALYZERS.keys())
 
 
 def analyze_experiment(
@@ -461,16 +502,15 @@ def analyze_experiment(
     key = target.strip().lower()
     root = Path(data_dir)
 
-    if key == "e1a":
-        return [analyze_e1a(data_dir=root)]
-    if key == "e1b":
-        return [analyze_e1b(data_dir=root)]
+    if key in _ANALYZERS:
+        return [_ANALYZERS[key](root)]
+
     if key == "all":
-        results: list[AnalysisResult] = []
-        if list_runs(data_dir=root, experiment="e1a"):
-            results.append(analyze_e1a(data_dir=root))
-        if list_runs(data_dir=root, experiment="e1b"):
-            results.append(analyze_e1b(data_dir=root))
+        results = [
+            analyzer(root)
+            for exp_id, analyzer in _ANALYZERS.items()
+            if list_runs(data_dir=root, experiment=exp_id)
+        ]
         if not results:
             raise FileNotFoundError(
                 f"Tidak ada data mentah eksperimen yang siap dianalisis di {root / 'runs'}."
@@ -496,7 +536,6 @@ __all__ = [
     "E1aRunSummary",
     "E1bAnalysisResult",
     "E1bRunSummary",
-    "TerminationReason",
     "analyze_e1a",
     "analyze_e1b",
     "analyze_experiment",
