@@ -46,9 +46,10 @@ def _assert_valid_outputs(result: PlotResult) -> None:
     assert result.pdf_path.stat().st_size > 1000
     assert result.png_path.stat().st_size > 1000
 
-    pdf_header = result.pdf_path.read_bytes()[:8]
+    pdf_bytes = result.pdf_path.read_bytes()
     png_header = result.png_path.read_bytes()[:8]
-    assert pdf_header.startswith(b"%PDF-")
+    assert pdf_bytes.startswith(b"%PDF-")
+    assert b"/Type /Page" in pdf_bytes
     assert png_header == b"\x89PNG\r\n\x1a\n"
 
     with Image.open(result.png_path) as img:
@@ -593,5 +594,83 @@ def test_plot_figures_all_and_error_cases(
     bad_csv.write_text("run_id,scenario,k,orbit_class_analytic,parabolic_sensitive,termination_reason,r0_m,R_central_m,x_m,y_m\n", encoding="utf-8")
     with pytest.raises(ValueError):
         plot_figure("F1", derived_dir=empty_dir, figures_dir=fig_dir)
+
+
+def test_f3_low_error_escape_and_f5_symplectic_only_edge_cases(
+    derived_only_dir: Path,
+    tmp_path: Path,
+) -> None:
+    # 1. F3: kurva lepas berakhir jauh di bawah nilai puncak panel (anotasi mengarah ke atas)
+    syn_dir = tmp_path / "syn_edge"
+    syn_dir.mkdir()
+    with (syn_dir / "F3.csv").open("w", encoding="utf-8", newline="\n") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(F3_COLUMNS)
+        for t_s, t_orb, eps_e in ((0.0, 0.0, "1e-2"), (1e7, 0.5, "1e-10")):
+            writer.writerow(
+                [
+                    "e2a__sun_earth__k1.2__euler__N60",
+                    "sun_earth",
+                    "1.2",
+                    "euler",
+                    "60",
+                    "escaped",
+                    "4e7",
+                    "1e7",
+                    "1e7",
+                    "0.5",
+                    "lepas pada t = 0.50 T_orbit",
+                    f"{t_s}",
+                    f"{t_orb}",
+                    "-100",
+                    eps_e,
+                    eps_e,
+                    "1e15",
+                    "1e-4",
+                    "1e-4",
+                    "1e-2",
+                    "1e-4",
+                    "1e-2",
+                    "1e-2",
+                    "0",
+                    "deadbeef",
+                ]
+            )
+
+    fig_dir = tmp_path / "edge_figs"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res_f3 = plot_f3(derived_dir=syn_dir, figures_dir=fig_dir, poster=False)
+    assert not caught
+    _assert_valid_outputs(res_f3)
+    ann_texts = [t for t in res_f3.figure.axes[0].texts if "lepas pada t =" in t.get_text()]
+    assert len(ann_texts) == 1
+    assert ann_texts[0].get_verticalalignment() == "bottom"
+
+    # 2. F5 tanpa Euler (hanya verlet) + ubah skenario ke earth_leo untuk uji format luas besar
+    with (derived_only_dir / "F5.csv").open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+        fieldnames = list(rows[0].keys())
+    verlet_rows = [r for r in rows if r["integrator"] == "verlet"]
+    for r in verlet_rows:
+        r["scenario"] = "earth_leo"
+    with (syn_dir / "F5.csv").open("w", encoding="utf-8", newline="\n") as fh:
+        dict_writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        dict_writer.writeheader()
+        dict_writer.writerows(verlet_rows)
+
+    with warnings.catch_warnings(record=True) as caught_f5:
+        warnings.simplefilter("always")
+        res_f5 = plot_f5(derived_dir=syn_dir, figures_dir=fig_dir, poster=False)
+    assert not caught_f5
+    _assert_valid_outputs(res_f5)
+    ax_sectors, ax_rate = res_f5.figure.axes
+    assert "selang" in ax_sectors.get_title()
+    assert "km²" in " ".join(t.get_text() for t in ax_sectors.texts)
+    assert "km²/menit" in ax_rate.get_ylabel()
+    summary_box = [t for t in ax_rate.texts if "Maks |δ(dA/dt)|:" in t.get_text()]
+    assert len(summary_box) == 1
+    assert summary_box[0].get_position()[1] == pytest.approx(0.04)
+
 
 

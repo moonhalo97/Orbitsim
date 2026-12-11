@@ -1,4 +1,4 @@
-"""Smoke test ringan entrypoint CLI orbitsim (run, analyze, package)."""
+"""Smoke test ringan entrypoint CLI orbitsim (run, analyze, plot, package)."""
 
 from __future__ import annotations
 

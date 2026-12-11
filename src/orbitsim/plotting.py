@@ -196,20 +196,30 @@ def _figure_context(
         yield fig
 
 
-def _export_figure(
+def _finalize_figure(
     fig: Figure,
     *,
     figure_id: str,
-    figures_dir: Path,
+    source_csv: Path,
+    figures_dir: Path | str,
     poster: bool,
-) -> tuple[Path, Path]:
-    figures_dir.mkdir(parents=True, exist_ok=True)
+) -> PlotResult:
+    out_dir = Path(figures_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     stem = f"{figure_id}_poster" if poster else figure_id
-    pdf_path = figures_dir / f"{stem}.pdf"
-    png_path = figures_dir / f"{stem}.png"
+    pdf_path = out_dir / f"{stem}.pdf"
+    png_path = out_dir / f"{stem}.png"
     fig.savefig(pdf_path, format="pdf", bbox_inches="tight")
     fig.savefig(png_path, format="png", dpi=EXPORT_DPI, bbox_inches="tight")
-    return pdf_path, png_path
+    return PlotResult(
+        figure_id=figure_id,
+        source_csv=source_csv,
+        pdf_path=pdf_path,
+        png_path=png_path,
+        poster=poster,
+        dpi=EXPORT_DPI,
+        figure=fig,
+    )
 
 
 def _read_derived_rows(
@@ -234,6 +244,19 @@ def _read_derived_rows(
     if not rows:
         raise ValueError(f"Berkas data turunan {csv_path} tidak memiliki baris data.")
     return rows
+
+
+def _group_rows_by_run_id(
+    rows: Sequence[dict[str, str]],
+    csv_path: Path,
+) -> dict[str, list[dict[str, str]]]:
+    grouped: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        rid = row["run_id"].strip()
+        if not rid:
+            raise ValueError(f"Baris pada {csv_path} kehilangan 'run_id'.")
+        grouped.setdefault(rid, []).append(row)
+    return grouped
 
 
 def _opt_float(raw: str | None) -> float | None:
@@ -284,6 +307,16 @@ def _opt_bool(raw: str | None) -> bool | None:
     raise ValueError(f"Nilai boolean tidak sah pada data turunan: {raw!r}.")
 
 
+def _parse_optional_series(
+    grp: Sequence[dict[str, str]],
+    column: str,
+) -> npt.NDArray[np.float64] | None:
+    vals = [_opt_float(r.get(column)) for r in grp]
+    if all(val is not None for val in vals):
+        return np.array([val for val in vals if val is not None], dtype=np.float64)
+    return None
+
+
 def _integrator_sort_key(name: str) -> int:
     if name in INTEGRATOR_ORDER:
         return INTEGRATOR_ORDER.index(name)
@@ -302,35 +335,83 @@ def _integrator_style(name: str, index: int = 0) -> IntegratorVisualStyle:
     )
 
 
-def _length_unit(scenario: str) -> tuple[float, str]:
-    if scenario == "sun_earth":
-        return (AU, "AU")
-    if scenario == "earth_leo":
-        return (KM_M, "km")
-    return (1.0, "m")
+@dataclass(frozen=True, slots=True)
+class _ScenarioDisplaySpec:
+    order: int
+    title: str
+    short_label: str
+    tick_label: str
+    length_scale: float
+    length_unit: str
+    time_scale: float
+    time_unit: str
 
 
-def _time_unit(scenario: str) -> tuple[float, str]:
-    if scenario == "sun_earth":
-        return (DAY_S, "hari")
-    if scenario == "earth_leo":
-        return (MINUTE_S, "menit")
-    return (1.0, "s")
+_SCENARIO_SPECS: Mapping[str, _ScenarioDisplaySpec] = MappingProxyType(
+    {
+        "sun_earth": _ScenarioDisplaySpec(
+            order=0,
+            title="Matahari–Bumi",
+            short_label="Matahari–Bumi",
+            tick_label="SE",
+            length_scale=AU,
+            length_unit="AU",
+            time_scale=DAY_S,
+            time_unit="hari",
+        ),
+        "earth_leo": _ScenarioDisplaySpec(
+            order=1,
+            title="Bumi–Satelit LEO",
+            short_label="LEO",
+            tick_label="LEO",
+            length_scale=KM_M,
+            length_unit="km",
+            time_scale=MINUTE_S,
+            time_unit="menit",
+        ),
+    }
+)
+
+
+def _scenario_spec(scenario: str) -> _ScenarioDisplaySpec:
+    if scenario in _SCENARIO_SPECS:
+        return _SCENARIO_SPECS[scenario]
+    return _ScenarioDisplaySpec(
+        order=99,
+        title=scenario,
+        short_label=scenario,
+        tick_label=scenario,
+        length_scale=1.0,
+        length_unit="m",
+        time_scale=1.0,
+        time_unit="s",
+    )
 
 
 def _area_unit(scenario: str) -> tuple[float, str]:
-    scale, unit = _length_unit(scenario)
-    return (scale * scale, f"{unit}²")
+    spec = _scenario_spec(scenario)
+    return (spec.length_scale * spec.length_scale, f"{spec.length_unit}²")
 
 
-def _areal_velocity_unit(scenario: str) -> tuple[float, str]:
-    l_scale, l_unit = _length_unit(scenario)
-    t_scale, t_unit = _time_unit(scenario)
-    return ((l_scale * l_scale) / t_scale, f"{l_unit}²/{t_unit}")
+def _sector_velocity_unit(scenario: str) -> tuple[float, str]:
+    spec = _scenario_spec(scenario)
+    return (
+        (spec.length_scale * spec.length_scale) / spec.time_scale,
+        f"{spec.length_unit}²/{spec.time_unit}",
+    )
 
 
 def _fmt_comma(value: float, fmt: str = ".4g") -> str:
     return format(value, fmt).replace(".", ",")
+
+
+def _fmt_sector_area(value: float, *, precision: int = 3) -> str:
+    if value == 0.0:
+        return "0"
+    abs_v = abs(value)
+    if abs_v >= 1000.0 or abs_v < 0.01:
+        return _fmt_comma(value, f".{precision}g")
+    return _fmt_comma(value, f".{precision}f")
 
 
 def _format_k_label(k: float) -> str:
@@ -339,12 +420,57 @@ def _format_k_label(k: float) -> str:
     return f"k = {_fmt_comma(k, '.4g')}"
 
 
-def _scenario_title(scenario: str) -> str:
-    if scenario == "sun_earth":
-        return "Matahari–Bumi"
-    if scenario == "earth_leo":
-        return "Bumi–Satelit LEO"
-    return scenario
+def _orbit_time_x_label(t_orbit_s: float | None, scenario: str) -> str:
+    spec = _scenario_spec(scenario)
+    if t_orbit_s is not None and t_orbit_s > 0.0:
+        t_orb_u = t_orbit_s / spec.time_scale
+        return (
+            rf"Waktu ($t / T_\mathrm{{orbit}}$; "
+            rf"$1\,T_\mathrm{{orbit}}$ = {_fmt_comma(t_orb_u, '.4g')} {spec.time_unit})"
+        )
+    return f"Waktu ({spec.time_unit})"
+
+
+def _draw_central_and_r0_markers(
+    ax: Axes,
+    *,
+    r0_u: float,
+    poster: bool,
+    central_label: str = "Benda pusat",
+    show_in_legend: bool = True,
+    draw_spoke: bool = False,
+) -> None:
+    ax.plot(
+        0.0,
+        0.0,
+        marker="*",
+        markersize=13.5 if poster else 9.5,
+        color="#E69F00",
+        markeredgecolor="#222222",
+        markeredgewidth=0.75,
+        linestyle="None",
+        zorder=8,
+        label=central_label if show_in_legend else "_nolegend_",
+    )
+    if draw_spoke:
+        ax.plot(
+            [0.0, r0_u],
+            [0.0, 0.0],
+            color="#666666",
+            linestyle=":",
+            linewidth=1.3 if poster else 0.9,
+            zorder=4,
+        )
+    ax.plot(
+        r0_u,
+        0.0,
+        marker="D",
+        markersize=6.8 if poster else 4.8,
+        color="#222222",
+        linestyle="None",
+        zorder=9,
+        label=r"Jarak awal $r_0$" if show_in_legend else "_nolegend_",
+    )
 
 
 def _orbit_class_text(
@@ -399,12 +525,7 @@ _F1_REQUIRED_COLUMNS: tuple[str, ...] = (
 
 def _load_f1_runs(csv_path: Path) -> dict[str, list[_F1RunData]]:
     rows = _read_derived_rows(csv_path, required_columns=_F1_REQUIRED_COLUMNS)
-    grouped: dict[str, list[dict[str, str]]] = {}
-    for row in rows:
-        rid = row["run_id"].strip()
-        if not rid:
-            raise ValueError(f"Baris pada {csv_path} kehilangan 'run_id'.")
-        grouped.setdefault(rid, []).append(row)
+    grouped = _group_rows_by_run_id(rows, csv_path)
 
     by_scenario: dict[str, list[_F1RunData]] = {}
     for rid, grp in grouped.items():
@@ -438,13 +559,16 @@ def _load_f1_runs(csv_path: Path) -> dict[str, list[_F1RunData]]:
     for runs in by_scenario.values():
         runs.sort(key=lambda item: (item.k, item.run_id))
 
-    scenario_order = {"sun_earth": 0, "earth_leo": 1}
-    ordered_keys = sorted(by_scenario.keys(), key=lambda s: (scenario_order.get(s, 99), s))
+    ordered_keys = sorted(
+        by_scenario.keys(),
+        key=lambda s: (_scenario_spec(s).order, s),
+    )
     return {key: by_scenario[key] for key in ordered_keys}
 
 
 def _plot_f1_panel(ax: Axes, scenario: str, runs: list[_F1RunData], *, poster: bool) -> None:
-    l_scale, l_unit = _length_unit(scenario)
+    spec = _scenario_spec(scenario)
+    l_scale, l_unit = spec.length_scale, spec.length_unit
     r0_u = runs[0].r0_m / l_scale
     r_central_u = runs[0].R_central_m / l_scale
 
@@ -463,38 +587,32 @@ def _plot_f1_panel(ax: Axes, scenario: str, runs: list[_F1RunData], *, poster: b
         )
         ax.add_patch(earth_patch)
         ax.plot(0.0, 0.0, marker="+", color="#1F5A7A", markersize=7 if poster else 5, zorder=3)
-    else:
         ax.plot(
-            0.0,
-            0.0,
-            marker="*",
-            markersize=14 if poster else 10,
-            color="#E69F00",
-            markeredgecolor="#222222",
-            markeredgewidth=0.8,
-            linestyle="None",
-            zorder=8,
-            label="Benda pusat (Matahari)",
+            [0.0, r0_u],
+            [0.0, 0.0],
+            color="#666666",
+            linestyle=":",
+            linewidth=1.3 if poster else 0.9,
+            zorder=4,
         )
-
-    ax.plot(
-        [0.0, r0_u],
-        [0.0, 0.0],
-        color="#666666",
-        linestyle=":",
-        linewidth=1.3 if poster else 0.9,
-        zorder=4,
-    )
-    ax.plot(
-        r0_u,
-        0.0,
-        marker="D",
-        markersize=7 if poster else 5,
-        color="#222222",
-        linestyle="None",
-        zorder=9,
-        label=r"Jarak awal $r_0$",
-    )
+        ax.plot(
+            r0_u,
+            0.0,
+            marker="D",
+            markersize=7 if poster else 5,
+            color="#222222",
+            linestyle="None",
+            zorder=9,
+            label=r"Jarak awal $r_0$",
+        )
+    else:
+        _draw_central_and_r0_markers(
+            ax,
+            r0_u=r0_u,
+            poster=poster,
+            central_label="Benda pusat (Matahari)",
+            draw_spoke=True,
+        )
 
     bound_x: list[float] = [0.0, r0_u]
     bound_y: list[float] = [0.0]
@@ -512,7 +630,10 @@ def _plot_f1_panel(ax: Axes, scenario: str, runs: list[_F1RunData], *, poster: b
         else:
             linestyle = "-"
 
-        is_escape = run.orbit_class in {"parabolic", "hyperbolic"}
+        is_escape = (
+            run.orbit_class in {"parabolic", "hyperbolic"}
+            or run.termination_reason == "escaped"
+        )
         if is_escape:
             has_escape = True
         else:
@@ -552,7 +673,7 @@ def _plot_f1_panel(ax: Axes, scenario: str, runs: list[_F1RunData], *, poster: b
             max((abs(v) for v in (*bound_x, *bound_y)), default=r0_u),
         )
         half = (
-            min(max(2.1 * r0_u, 1.25 * bound_r_max), 3.6 * r0_u)
+            max(2.1 * r0_u, 1.25 * bound_r_max)
             if has_escape
             else max(1.35 * r0_u, 1.2 * bound_r_max)
         )
@@ -575,7 +696,7 @@ def _plot_f1_panel(ax: Axes, scenario: str, runs: list[_F1RunData], *, poster: b
 
     ax.set_xlabel(f"x ({l_unit})")
     ax.set_ylabel(f"y ({l_unit})")
-    ax.set_title(_scenario_title(scenario))
+    ax.set_title(spec.title)
     ax.legend(loc="best", frameon=True, framealpha=0.9)
 
 
@@ -599,22 +720,13 @@ def plot_f1(
             ax = fig.add_subplot(1, n_panels, idx)
             _plot_f1_panel(ax, scenario, runs, poster=poster)
         fig.suptitle("Galeri Jenis Lintasan dalam Medan Gravitasi Gaya Sentral")
-        pdf_path, png_path = _export_figure(
+        return _finalize_figure(
             fig,
             figure_id="F1",
-            figures_dir=Path(figures_dir),
+            source_csv=source_csv,
+            figures_dir=figures_dir,
             poster=poster,
         )
-
-    return PlotResult(
-        figure_id="F1",
-        source_csv=source_csv,
-        pdf_path=pdf_path,
-        png_path=png_path,
-        poster=poster,
-        dpi=EXPORT_DPI,
-        figure=fig,
-    )
 
 
 class _PlotterProtocol(Protocol):
@@ -661,12 +773,7 @@ _F2_REQUIRED_COLUMNS: tuple[str, ...] = (
 
 def _load_f2_runs(csv_path: Path) -> list[_F2RunData]:
     rows = _read_derived_rows(csv_path, required_columns=_F2_REQUIRED_COLUMNS)
-    grouped: dict[str, list[dict[str, str]]] = {}
-    for row in rows:
-        rid = row["run_id"].strip()
-        if not rid:
-            raise ValueError(f"Baris pada {csv_path} kehilangan 'run_id'.")
-        grouped.setdefault(rid, []).append(row)
+    grouped = _group_rows_by_run_id(rows, csv_path)
 
     runs: list[_F2RunData] = []
     for rid, grp in grouped.items():
@@ -716,8 +823,9 @@ def plot_f2(
 
     ref_candidate = next((r for r in runs if r.integrator == "rk4"), runs[0])
     scenario = ref_candidate.scenario
-    l_scale, l_unit = _length_unit(scenario)
-    t_scale, t_unit = _time_unit(scenario)
+    spec = _scenario_spec(scenario)
+    l_scale, l_unit = spec.length_scale, spec.length_unit
+    t_scale, t_unit = spec.time_scale, spec.time_unit
     r0_u = ref_candidate.r0_m / l_scale
 
     if ref_candidate.T_orbit_s is not None and ref_candidate.T_orbit_s > 0.0:
@@ -748,11 +856,23 @@ def plot_f2(
     )
     half_full = min(max(max_abs_data * 1.08, 3.0 * r0_u), 15.0 * r0_u)
 
-    x_ana_min = float(np.min(x_ana_u))
-    x_ana_max = float(np.max(x_ana_u))
-    y_ana_abs = float(np.max(np.abs(y_ana_u)))
-    x_zoom_mid = 0.5 * (x_ana_min + x_ana_max)
-    half_zoom = max(0.5 * (x_ana_max - x_ana_min), y_ana_abs, 1.3 * r0_u) * 1.25
+    r_ana_max = float(np.max(np.hypot(x_ana_u, y_ana_u)))
+    zoom_xs = [float(np.min(x_ana_u)), float(np.max(x_ana_u))]
+    zoom_ys = [float(np.min(y_ana_u)), float(np.max(y_ana_u))]
+    for run in runs:
+        rx = run.x_m / l_scale
+        ry = run.y_m / l_scale
+        if float(np.max(np.hypot(rx, ry))) <= 1.6 * r_ana_max:
+            zoom_xs.extend([float(np.min(rx)), float(np.max(rx))])
+            zoom_ys.extend([float(np.min(ry)), float(np.max(ry))])
+
+    x_zoom_min, x_zoom_max = min(zoom_xs), max(zoom_xs)
+    y_zoom_min, y_zoom_max = min(zoom_ys), max(zoom_ys)
+    x_zoom_mid = 0.5 * (x_zoom_min + x_zoom_max)
+    y_zoom_mid = 0.5 * (y_zoom_min + y_zoom_max)
+    half_zoom = (
+        max(0.5 * (x_zoom_max - x_zoom_min), 0.5 * (y_zoom_max - y_zoom_min), 1.3 * r0_u) * 1.22
+    )
 
     figsize = (15.6, 7.4) if poster else (11.8, 5.6)
     with _figure_context(figsize, poster=poster) as fig:
@@ -761,27 +881,11 @@ def plot_f2(
 
         for ax, show_extra_markers in ((ax_full, True), (ax_zoom, False)):
             ax.set_aspect("equal", adjustable="box")
-            ax.plot(
-                0.0,
-                0.0,
-                marker="*",
-                markersize=13 if poster else 9.5,
-                color="#E69F00",
-                markeredgecolor="#222222",
-                markeredgewidth=0.7,
-                linestyle="None",
-                zorder=8,
-                label="Benda pusat" if show_extra_markers else "_nolegend_",
-            )
-            ax.plot(
-                r0_u,
-                0.0,
-                marker="D",
-                markersize=6.5 if poster else 4.5,
-                color="#222222",
-                linestyle="None",
-                zorder=9,
-                label=r"Jarak awal $r_0$" if show_extra_markers else "_nolegend_",
+            _draw_central_and_r0_markers(
+                ax,
+                r0_u=r0_u,
+                poster=poster,
+                show_in_legend=show_extra_markers,
             )
             ax.plot(
                 x_ana_u,
@@ -811,31 +915,22 @@ def plot_f2(
         ax_full.legend(loc="best", frameon=True, framealpha=0.9)
 
         ax_zoom.set_xlim(x_zoom_mid - half_zoom, x_zoom_mid + half_zoom)
-        ax_zoom.set_ylim(-half_zoom, half_zoom)
+        ax_zoom.set_ylim(y_zoom_mid - half_zoom, y_zoom_mid + half_zoom)
         ax_zoom.set_title("Tampilan Dekat Orbit Terikat")
         ax_zoom.legend(loc="best", frameon=True, framealpha=0.9)
 
         fig.suptitle(
             f"Perbandingan Empat Integrator Langkah Kasar "
-            f"({_scenario_title(scenario)}, k = {_fmt_comma(ref_candidate.k)}, "
+            f"({spec.title}, k = {_fmt_comma(ref_candidate.k)}, "
             f"N = {ref_candidate.N}, {dur_text})"
         )
-        pdf_path, png_path = _export_figure(
+        return _finalize_figure(
             fig,
             figure_id="F2",
-            figures_dir=Path(figures_dir),
+            source_csv=source_csv,
+            figures_dir=figures_dir,
             poster=poster,
         )
-
-    return PlotResult(
-        figure_id="F2",
-        source_csv=source_csv,
-        pdf_path=pdf_path,
-        png_path=png_path,
-        poster=poster,
-        dpi=EXPORT_DPI,
-        figure=fig,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -876,26 +971,11 @@ _F3_REQUIRED_COLUMNS: tuple[str, ...] = (
 
 def _load_f3_runs(csv_path: Path) -> list[_F3RunData]:
     rows = _read_derived_rows(csv_path, required_columns=_F3_REQUIRED_COLUMNS)
-    grouped: dict[str, list[dict[str, str]]] = {}
-    for row in rows:
-        rid = row["run_id"].strip()
-        if not rid:
-            raise ValueError(f"Baris pada {csv_path} kehilangan 'run_id'.")
-        grouped.setdefault(rid, []).append(row)
+    grouped = _group_rows_by_run_id(rows, csv_path)
 
     runs: list[_F3RunData] = []
     for rid, grp in grouped.items():
         first = grp[0]
-        t_orbits_vals = [_opt_float(r.get("t_orbits")) for r in grp]
-        t_orbits_arr: npt.NDArray[np.float64] | None
-        if all(val is not None for val in t_orbits_vals):
-            t_orbits_arr = np.array(
-                [val for val in t_orbits_vals if val is not None],
-                dtype=np.float64,
-            )
-        else:
-            t_orbits_arr = None
-
         runs.append(
             _F3RunData(
                 run_id=rid,
@@ -911,7 +991,7 @@ def _load_f3_runs(csv_path: Path) -> list[_F3RunData]:
                 t_s=np.array(
                     [_req_float(r.get("t_s"), "t_s", csv_path) for r in grp], dtype=np.float64
                 ),
-                t_orbits=t_orbits_arr,
+                t_orbits=_parse_optional_series(grp, "t_orbits"),
                 abs_rel_eps_err=np.array(
                     [
                         _req_float(r.get("abs_rel_eps_err"), "abs_rel_eps_err", csv_path)
@@ -942,27 +1022,24 @@ def plot_f3(
 
     ref = runs[0]
     scenario = ref.scenario
-    t_scale, t_unit = _time_unit(scenario)
+    spec = _scenario_spec(scenario)
+    t_scale, t_unit = spec.time_scale, spec.time_unit
     use_orbits = all(r.t_orbits is not None for r in runs) and (
         ref.T_orbit_s is not None and ref.T_orbit_s > 0.0
     )
+    x_label = _orbit_time_x_label(ref.T_orbit_s if use_orbits else None, scenario)
 
-    if use_orbits and ref.T_orbit_s is not None:
-        t_orb_u = ref.T_orbit_s / t_scale
-        x_label = (
-            rf"Waktu ($t / T_\mathrm{{orbit}}$; "
-            rf"$1\,T_\mathrm{{orbit}}$ = {_fmt_comma(t_orb_u, '.4g')} {t_unit})"
-        )
-    else:
-        x_label = f"Waktu ({t_unit})"
+    x_series_list: list[npt.NDArray[np.float64]] = [
+        run.t_orbits if (use_orbits and run.t_orbits is not None) else run.t_s / t_scale
+        for run in runs
+    ]
+    eps_series_list = [np.maximum(run.abs_rel_eps_err, LOG_DISPLAY_FLOOR) for run in runs]
+    h_series_list = [np.maximum(run.abs_rel_h_err, LOG_DISPLAY_FLOOR) for run in runs]
 
-    x_series_list: list[npt.NDArray[np.float64]] = []
-    for run in runs:
-        if use_orbits and run.t_orbits is not None:
-            x_series_list.append(run.t_orbits)
-        else:
-            x_series_list.append(run.t_s / t_scale)
     x_max = max(float(np.max(xs)) for xs in x_series_list)
+    log_eps_min = math.log10(min(float(np.min(vals)) for vals in eps_series_list))
+    log_eps_max = math.log10(max(float(np.max(vals)) for vals in eps_series_list))
+    log_eps_mid = 0.5 * (log_eps_min + log_eps_max)
 
     figsize = (13.0, 9.2) if poster else (9.6, 7.0)
     with _figure_context(figsize, poster=poster) as fig:
@@ -972,10 +1049,10 @@ def plot_f3(
         ax_eps.set_yscale("log")
         ax_h.set_yscale("log")
 
-        for idx, (run, x_vals) in enumerate(zip(runs, x_series_list, strict=True)):
+        for idx, (run, x_vals, eps_vals, h_vals) in enumerate(
+            zip(runs, x_series_list, eps_series_list, h_series_list, strict=True)
+        ):
             style = _integrator_style(run.integrator, idx)
-            eps_vals = np.maximum(run.abs_rel_eps_err, LOG_DISPLAY_FLOOR)
-            h_vals = np.maximum(run.abs_rel_h_err, LOG_DISPLAY_FLOOR)
 
             ax_eps.plot(
                 x_vals,
@@ -999,55 +1076,43 @@ def plot_f3(
                 y_eps_last = float(eps_vals[-1])
                 y_h_last = float(h_vals[-1])
                 unit_suffix = r" $T_\mathrm{orbit}$" if use_orbits else f" {t_unit}"
-                ann_text = run.annotation or f"lepas pada t = {_fmt_comma(x_last, '.3g')}{unit_suffix}"
+                ann_text = (
+                    run.annotation or f"lepas pada t = {_fmt_comma(x_last, '.3g')}{unit_suffix}"
+                )
 
-                ax_eps.axvline(
-                    x_last,
-                    color=style.color,
-                    linestyle=":",
-                    linewidth=1.3 if poster else 1.0,
-                    alpha=0.7,
-                    zorder=style.zorder,
-                )
-                ax_h.axvline(
-                    x_last,
-                    color=style.color,
-                    linestyle=":",
-                    linewidth=1.3 if poster else 1.0,
-                    alpha=0.7,
-                    zorder=style.zorder,
-                )
-                ax_eps.plot(
-                    x_last,
-                    y_eps_last,
-                    marker="X",
-                    markersize=9.5 if poster else 7.0,
-                    color=style.color,
-                    markeredgecolor="#222222",
-                    markeredgewidth=0.7,
-                    linestyle="None",
-                    zorder=style.zorder + 3,
-                )
-                ax_h.plot(
-                    x_last,
-                    y_h_last,
-                    marker="X",
-                    markersize=9.5 if poster else 7.0,
-                    color=style.color,
-                    markeredgecolor="#222222",
-                    markeredgewidth=0.7,
-                    linestyle="None",
-                    zorder=style.zorder + 3,
-                )
+                for ax in (ax_eps, ax_h):
+                    ax.axvline(
+                        x_last,
+                        color=style.color,
+                        linestyle=":",
+                        linewidth=1.3 if poster else 1.0,
+                        alpha=0.7,
+                        zorder=style.zorder,
+                    )
+                for ax, y_last in ((ax_eps, y_eps_last), (ax_h, y_h_last)):
+                    ax.plot(
+                        x_last,
+                        y_last,
+                        marker="X",
+                        markersize=9.5 if poster else 7.0,
+                        color=style.color,
+                        markeredgecolor="#222222",
+                        markeredgewidth=0.7,
+                        linestyle="None",
+                        zorder=style.zorder + 3,
+                    )
 
                 place_right = x_last <= 0.65 * x_max
+                place_below = math.log10(y_eps_last) >= log_eps_mid
+                dx = 16 if place_right else -16
+                dy = -24 if place_below else 24
                 ax_eps.annotate(
                     f"{style.label}: {ann_text}",
                     xy=(x_last, y_eps_last),
-                    xytext=(16, -24) if place_right else (-16, -24),
+                    xytext=(dx, dy),
                     textcoords="offset points",
                     ha="left" if place_right else "right",
-                    va="top",
+                    va="top" if place_below else "bottom",
                     fontsize=12.0 if poster else 8.8,
                     color=style.color,
                     fontweight="bold",
@@ -1090,40 +1155,15 @@ def plot_f3(
 
         fig.suptitle(
             f"Uji Kekekalan Jangka Panjang "
-            f"({_scenario_title(scenario)}, k = {_fmt_comma(ref.k)}, N = {ref.N})"
+            f"({spec.title}, k = {_fmt_comma(ref.k)}, N = {ref.N})"
         )
-        pdf_path, png_path = _export_figure(
+        return _finalize_figure(
             fig,
             figure_id="F3",
-            figures_dir=Path(figures_dir),
+            source_csv=source_csv,
+            figures_dir=figures_dir,
             poster=poster,
         )
-
-    return PlotResult(
-        figure_id="F3",
-        source_csv=source_csv,
-        pdf_path=pdf_path,
-        png_path=png_path,
-        poster=poster,
-        dpi=EXPORT_DPI,
-        figure=fig,
-    )
-
-
-def _short_scenario_label(scenario: str) -> str:
-    if scenario == "sun_earth":
-        return "Matahari–Bumi"
-    if scenario == "earth_leo":
-        return "LEO"
-    return scenario
-
-
-def _short_scenario_tick(scenario: str) -> str:
-    if scenario == "sun_earth":
-        return "SE"
-    if scenario == "earth_leo":
-        return "LEO"
-    return scenario
 
 
 def _break_angle_jumps(
@@ -1147,6 +1187,8 @@ class _F4RunData:
     scenario: str
     k: float
     orbit_class: str
+    integrator: str
+    N: int
     theta_rad: npt.NDArray[np.float64]
     conic_residual_over_p: npt.NDArray[np.float64]
     max_abs_conic_residual_over_p: float
@@ -1160,6 +1202,8 @@ _F4_REQUIRED_COLUMNS: tuple[str, ...] = (
     "run_id",
     "scenario",
     "k",
+    "integrator",
+    "N",
     "orbit_class",
     "theta_rad",
     "conic_residual_over_p",
@@ -1173,12 +1217,7 @@ _F4_REQUIRED_COLUMNS: tuple[str, ...] = (
 
 def _load_f4_runs(csv_path: Path) -> list[_F4RunData]:
     rows = _read_derived_rows(csv_path, required_columns=_F4_REQUIRED_COLUMNS)
-    grouped: dict[str, list[dict[str, str]]] = {}
-    for row in rows:
-        rid = row["run_id"].strip()
-        if not rid:
-            raise ValueError(f"Baris pada {csv_path} kehilangan 'run_id'.")
-        grouped.setdefault(rid, []).append(row)
+    grouped = _group_rows_by_run_id(rows, csv_path)
 
     runs: list[_F4RunData] = []
     for rid, grp in grouped.items():
@@ -1189,6 +1228,8 @@ def _load_f4_runs(csv_path: Path) -> list[_F4RunData]:
                 scenario=first["scenario"].strip(),
                 k=_req_float(first.get("k"), "k", csv_path),
                 orbit_class=first["orbit_class"].strip(),
+                integrator=first["integrator"].strip(),
+                N=_req_int(first.get("N"), "N", csv_path),
                 theta_rad=np.array(
                     [_req_float(r.get("theta_rad"), "theta_rad", csv_path) for r in grp],
                     dtype=np.float64,
@@ -1228,8 +1269,16 @@ def _load_f4_runs(csv_path: Path) -> list[_F4RunData]:
             )
         )
 
-    scenario_order = {"sun_earth": 0, "earth_leo": 1}
-    runs.sort(key=lambda item: (scenario_order.get(item.scenario, 99), item.k, item.run_id))
+    runs.sort(
+        key=lambda item: (
+            _scenario_spec(item.scenario).order,
+            item.scenario,
+            item.k,
+            _integrator_sort_key(item.integrator),
+            item.N,
+            item.run_id,
+        )
+    )
     return runs
 
 
@@ -1249,6 +1298,7 @@ def plot_f4(
         ax_osc = fig.add_subplot(1, 2, 2)
 
         has_dup_sk = len({(r.scenario, r.k) for r in runs}) < len(runs)
+        has_dup_skn = len({(r.scenario, r.k, r.N) for r in runs}) < len(runs)
 
         ax_res.axhline(
             0.0,
@@ -1266,9 +1316,11 @@ def plot_f4(
             max_abs_res = max(max_abs_res, float(np.max(np.abs(run.conic_residual_over_p))))
             color = GALLERY_PALETTE[idx % len(GALLERY_PALETTE)]
             linestyle = "--" if run.scenario == "earth_leo" else "-"
-            label = f"{_short_scenario_label(run.scenario)}, {_format_k_label(run.k)}"
-            if has_dup_sk:
-                label = f"{label} ({run.run_id.split('__')[-1]})"
+            label = f"{_scenario_spec(run.scenario).short_label}, {_format_k_label(run.k)}"
+            if has_dup_skn:
+                label = f"{label} ({_integrator_style(run.integrator).label}, N={run.N})"
+            elif has_dup_sk:
+                label = f"{label} (N={run.N})"
             ax_res.plot(
                 x_plot,
                 y_plot,
@@ -1370,9 +1422,11 @@ def plot_f4(
         ax_osc.set_xticks(x_pos)
         tick_labels = []
         for r in runs:
-            base_tick = f"{_short_scenario_tick(r.scenario)}\nk={_fmt_comma(r.k, '.3g')}"
-            if has_dup_sk:
-                base_tick = f"{base_tick}\n({r.run_id.split('__')[-1]})"
+            base_tick = f"{_scenario_spec(r.scenario).tick_label}\nk={_fmt_comma(r.k, '.3g')}"
+            if has_dup_skn:
+                base_tick = f"{base_tick}\n({r.integrator}, N={r.N})"
+            elif has_dup_sk:
+                base_tick = f"{base_tick}\n(N={r.N})"
             tick_labels.append(base_tick)
         ax_osc.set_xticklabels(tick_labels)
         ax_osc.set_xlabel(r"Skenario dan rasio kecepatan $k$")
@@ -1381,22 +1435,13 @@ def plot_f4(
         ax_osc.legend(loc="best", frameon=True, framealpha=0.92)
 
         fig.suptitle("Validasi Hukum Kepler I: Residual Radial dan Elemen Oskulasi")
-        pdf_path, png_path = _export_figure(
+        return _finalize_figure(
             fig,
             figure_id="F4",
-            figures_dir=Path(figures_dir),
+            source_csv=source_csv,
+            figures_dir=figures_dir,
             poster=poster,
         )
-
-    return PlotResult(
-        figure_id="F4",
-        source_csv=source_csv,
-        pdf_path=pdf_path,
-        png_path=png_path,
-        poster=poster,
-        dpi=EXPORT_DPI,
-        figure=fig,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1462,7 +1507,7 @@ _F5_REQUIRED_COLUMNS: tuple[str, ...] = (
 
 def _load_f5_data(csv_path: Path) -> tuple[list[_F5StepRunData], list[_F5SectorData]]:
     rows = _read_derived_rows(csv_path, required_columns=_F5_REQUIRED_COLUMNS)
-    grouped_steps: dict[str, list[dict[str, str]]] = {}
+    step_rows: list[dict[str, str]] = []
     sectors: list[_F5SectorData] = []
 
     for row in rows:
@@ -1471,7 +1516,7 @@ def _load_f5_data(csv_path: Path) -> tuple[list[_F5StepRunData], list[_F5SectorD
         if not rid:
             raise ValueError(f"Baris pada {csv_path} kehilangan 'run_id'.")
         if rt == "step":
-            grouped_steps.setdefault(rid, []).append(row)
+            step_rows.append(row)
         elif rt == "sector":
             sectors.append(
                 _F5SectorData(
@@ -1501,24 +1546,15 @@ def _load_f5_data(csv_path: Path) -> tuple[list[_F5StepRunData], list[_F5SectorD
         else:
             raise ValueError(f"Nilai row_type tidak dikenal pada {csv_path}: {rt!r}.")
 
-    if not grouped_steps:
+    if not step_rows:
         raise ValueError(f"Berkas {csv_path} tidak memuat baris 'step'.")
     if not sectors:
         raise ValueError(f"Berkas {csv_path} tidak memuat baris 'sector'.")
 
+    grouped_steps = _group_rows_by_run_id(step_rows, csv_path)
     step_runs: list[_F5StepRunData] = []
     for rid, grp in grouped_steps.items():
         first = grp[0]
-        t_mid_orb_vals = [_opt_float(r.get("t_mid_orbits")) for r in grp]
-        t_mid_orbits_arr: npt.NDArray[np.float64] | None
-        if all(val is not None for val in t_mid_orb_vals):
-            t_mid_orbits_arr = np.array(
-                [val for val in t_mid_orb_vals if val is not None],
-                dtype=np.float64,
-            )
-        else:
-            t_mid_orbits_arr = None
-
         step_runs.append(
             _F5StepRunData(
                 run_id=rid,
@@ -1536,7 +1572,7 @@ def _load_f5_data(csv_path: Path) -> tuple[list[_F5StepRunData], list[_F5SectorD
                     [_req_float(r.get("t_mid_s"), "t_mid_s", csv_path) for r in grp],
                     dtype=np.float64,
                 ),
-                t_mid_orbits=t_mid_orbits_arr,
+                t_mid_orbits=_parse_optional_series(grp, "t_mid_orbits"),
                 x_start_m=np.array(
                     [_req_float(r.get("x_start_m"), "x_start_m", csv_path) for r in grp],
                     dtype=np.float64,
@@ -1585,22 +1621,16 @@ def plot_f5(
         next((r for r in step_runs if r.integrator == "verlet"), step_runs[0]),
     )
     scenario = ref_run.scenario
-    l_scale, l_unit = _length_unit(scenario)
-    t_scale, t_unit = _time_unit(scenario)
+    spec = _scenario_spec(scenario)
+    l_scale, l_unit = spec.length_scale, spec.length_unit
+    t_scale = spec.time_scale
     area_scale, area_unit = _area_unit(scenario)
-    vel_scale, vel_unit = _areal_velocity_unit(scenario)
+    vel_scale, vel_unit = _sector_velocity_unit(scenario)
 
     use_orbits = all(r.t_mid_orbits is not None for r in step_runs) and (
         ref_run.T_orbit_s is not None and ref_run.T_orbit_s > 0.0
     )
-    if use_orbits and ref_run.T_orbit_s is not None:
-        t_orb_u = ref_run.T_orbit_s / t_scale
-        rate_x_label = (
-            rf"Waktu ($t / T_\mathrm{{orbit}}$; "
-            rf"$1\,T_\mathrm{{orbit}}$ = {_fmt_comma(t_orb_u, '.4g')} {t_unit})"
-        )
-    else:
-        rate_x_label = f"Waktu ({t_unit})"
+    rate_x_label = _orbit_time_x_label(ref_run.T_orbit_s if use_orbits else None, scenario)
 
     figsize = (16.0, 7.2) if poster else (12.4, 5.4)
     with _figure_context(figsize, poster=poster) as fig:
@@ -1665,7 +1695,7 @@ def plot_f5(
             ax_sectors.text(
                 tx,
                 ty,
-                f"{sec.sector_id}\n{_fmt_comma(area_u, '.3f')}",
+                f"{sec.sector_id}\n{_fmt_sector_area(area_u)}",
                 ha="center",
                 va="center",
                 fontsize=9.2 if poster else 6.8,
@@ -1674,29 +1704,8 @@ def plot_f5(
                 zorder=6,
             )
 
-        ax_sectors.plot(
-            0.0,
-            0.0,
-            marker="*",
-            markersize=13 if poster else 9.5,
-            color="#E69F00",
-            markeredgecolor="#222222",
-            markeredgewidth=0.7,
-            linestyle="None",
-            zorder=8,
-            label="Benda pusat",
-        )
         r0_u = float(x_traj[0])
-        ax_sectors.plot(
-            r0_u,
-            0.0,
-            marker="D",
-            markersize=6.5 if poster else 4.5,
-            color="#222222",
-            linestyle="None",
-            zorder=9,
-            label=r"Jarak awal $r_0$",
-        )
+        _draw_central_and_r0_markers(ax_sectors, r0_u=r0_u, poster=poster)
 
         x_min_t = float(np.min(x_traj))
         x_max_t = float(np.max(x_traj))
@@ -1713,7 +1722,7 @@ def plot_f5(
             0.02,
             (
                 f"Satuan luas juring: {area_unit}\n"
-                f"Luas analitik: {_fmt_comma(sec_ana_u, '.4f')} {area_unit}\n"
+                f"Luas analitik: {_fmt_sector_area(sec_ana_u, precision=4)} {area_unit}\n"
                 f"Maks |δA|: {max_sec_rel_err:.2e}"
             ),
             transform=ax_sectors.transAxes,
@@ -1731,7 +1740,10 @@ def plot_f5(
 
         ax_sectors.set_xlabel(f"x ({l_unit})")
         ax_sectors.set_ylabel(f"y ({l_unit})")
-        ax_sectors.set_title(rf"12 Juring Sama-Waktu ($\Delta t = T_\mathrm{{orbit}}/{len(sectors)}$)")
+        n_sec = len(sectors)
+        ax_sectors.set_title(
+            rf"{n_sec} Juring Sama-Waktu (selang $T_\mathrm{{orbit}}/{n_sec}$)"
+        )
         ax_sectors.legend(loc="upper right", frameon=True, framealpha=0.9)
 
         h0_half_u = ref_run.h0_half_m2_s / vel_scale
@@ -1769,10 +1781,20 @@ def plot_f5(
         )
 
         y_pad = max(0.12 * (dA_max - dA_min), 1e-4 * h0_half_u)
-        ax_rate.set_ylim(dA_min - y_pad, dA_max + y_pad)
+        y_low = dA_min - y_pad
+        y_high = dA_max + y_pad
+        rel_h0 = (h0_half_u - y_low) / (y_high - y_low)
+        if rel_h0 < 0.35:
+            box_y = 0.25
+        else:
+            # Beri ruang bawah khusus agar kotak ringkasan tidak menindih garis acuan h0/2
+            y_low = h0_half_u - max(1.6 * (y_high - h0_half_u), 2.5 * y_pad)
+            box_y = 0.04
+
+        ax_rate.set_ylim(y_low, y_high)
         ax_rate.text(
             0.98,
-            0.25,
+            box_y,
             "\n".join(summary_lines),
             transform=ax_rate.transAxes,
             ha="right",
@@ -1793,24 +1815,15 @@ def plot_f5(
 
         fig.suptitle(
             f"Validasi Hukum Kepler II: Juring Sama-Waktu dan Kecepatan Sektor "
-            f"({_scenario_title(scenario)}, k = {_fmt_comma(ref_run.k)}, N = {ref_run.N})"
+            f"({spec.title}, k = {_fmt_comma(ref_run.k)}, N = {ref_run.N})"
         )
-        pdf_path, png_path = _export_figure(
+        return _finalize_figure(
             fig,
             figure_id="F5",
-            figures_dir=Path(figures_dir),
+            source_csv=source_csv,
+            figures_dir=figures_dir,
             poster=poster,
         )
-
-    return PlotResult(
-        figure_id="F5",
-        source_csv=source_csv,
-        pdf_path=pdf_path,
-        png_path=png_path,
-        poster=poster,
-        dpi=EXPORT_DPI,
-        figure=fig,
-    )
 
 
 _PLOTTERS: Mapping[str, _PlotterProtocol] = MappingProxyType(
