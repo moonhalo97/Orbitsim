@@ -1,0 +1,18 @@
+# Data mentah simulasi dikemas ke GitHub Release, tidak di-commit (ADR 0006)
+data/runs/
+
+# Artefak build, cache, dan lingkungan Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+dataset.zip
+.DS_Store
