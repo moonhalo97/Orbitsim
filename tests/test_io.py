@@ -18,18 +18,26 @@ from orbitsim.constants import EARTH_LEO, SUN_EARTH
 from orbitsim.initial_conditions import make_initial_condition
 from orbitsim.io import (
     METADATA_FILENAME,
+    SEARCH_RESULTS_SUFFIX,
     TRAJECTORY_COLUMNS,
     TRAJECTORY_FILENAME,
     AnalyticMetadata,
     RawRun,
     RunMetadata,
+    SearchBatch,
+    SearchRecord,
+    build_search_batch,
     format_k_token,
     get_git_provenance,
     list_runs,
+    list_search_batches,
     make_run_id,
     package_raw_dataset,
     read_run,
+    read_search_batch,
+    search_batch_path,
     write_run,
+    write_search_batch,
 )
 from orbitsim.simulate import simulate
 
@@ -254,3 +262,181 @@ def test_list_runs_and_package_raw_dataset(tmp_path: Path) -> None:
         for meta_obj in (m1, m2):
             src_csv = (tmp_path / "runs" / meta_obj.run_id / TRAJECTORY_FILENAME).read_bytes()
             assert zf.read(f"data/runs/{meta_obj.run_id}/{TRAJECTORY_FILENAME}") == src_csv
+
+
+def test_search_batch_round_trip_and_package_inclusion(tmp_path: Path) -> None:
+    assert SEARCH_RESULTS_SUFFIX == "__searches.json"
+    expected_path = tmp_path / "runs" / "e3b__searches.json"
+    assert search_batch_path("e3b", data_dir=tmp_path) == expected_path
+    assert list_search_batches(data_dir=tmp_path) == []
+
+    rec_circ = SearchRecord(
+        sub_experiment="e3b_1",
+        kind="circular",
+        scenario="sun_earth",
+        GM=SUN_EARTH.GM,
+        r0=SUN_EARTH.r0,
+        R_central=SUN_EARTH.R_central,
+        integrator="verlet",
+        N=250,
+        dt_s=SUN_EARTH.T_ref / 250.0,
+        r_max_factor=50.0,
+        r_max=50.0 * SUN_EARTH.r0,
+        t_end_s=2.0 * SUN_EARTH.T_ref,
+        t_end_factor=None,
+        ref_periods=2.0,
+        k_bracket_low=0.9,
+        k_bracket_high=1.1,
+        tol=1e-8,
+        k_found=0.99992104,
+        k_low_final=0.999921036,
+        k_high_final=0.999921044,
+        bracket_width=8e-9,
+        objective_value=1.2e-7,
+        k_found_termination="t_end",
+        n_iterations=34,
+        n_evaluations=36,
+        is_richardson_companion=False,
+        run_id="e3b_1__sun_earth__k0.99992104__verlet__N250",
+    )
+    rec_esc = SearchRecord(
+        sub_experiment="e3b_3",
+        kind="escape_threshold",
+        scenario="sun_earth",
+        GM=SUN_EARTH.GM,
+        r0=SUN_EARTH.r0,
+        R_central=SUN_EARTH.R_central,
+        integrator="verlet",
+        N=500,
+        dt_s=SUN_EARTH.T_ref / 500.0,
+        r_max_factor=10.0,
+        r_max=10.0 * SUN_EARTH.r0,
+        t_end_s=1.2 * 0.5 * 5.5 ** 1.5 * SUN_EARTH.T_ref,
+        t_end_factor=1.2,
+        ref_periods=None,
+        k_bracket_low=1.3,
+        k_bracket_high=1.5,
+        tol=1e-7,
+        k_found=1.3484001,
+        k_low_final=1.34840005,
+        k_high_final=1.34840015,
+        bracket_width=1e-7,
+        objective_value=None,
+        k_found_termination="escaped",
+        n_iterations=21,
+        n_evaluations=23,
+        is_richardson_companion=True,
+        run_id="e3b_3_rmax10__sun_earth__k1.3484001__verlet__N500",
+    )
+
+    batch = build_search_batch("e3b", "Uji pencarian E3b", (rec_circ, rec_esc))
+    assert isinstance(batch, SearchBatch)
+    assert batch.orbitsim_version == __version__
+    assert isinstance(batch.git_dirty, bool)
+    datetime.fromisoformat(batch.created_at)
+
+    written_path = write_search_batch(batch, data_dir=tmp_path)
+    assert written_path == expected_path
+    assert written_path.is_file()
+
+    # File pencarian tidak boleh dikira sebagai direktori run mentah oleh list_runs
+    assert list_runs(data_dir=tmp_path) == []
+    assert list_search_batches(data_dir=tmp_path) == [expected_path]
+    assert list_search_batches(data_dir=tmp_path, experiment="e3b") == [expected_path]
+    assert list_search_batches(data_dir=tmp_path, experiment="e3a") == []
+
+    loaded = read_search_batch(written_path)
+    assert loaded == batch
+
+    # Pastikan hanya data mentah pencarian (tidak memuat kunci analitik/bias)
+    raw_json = json.loads(written_path.read_text(encoding="utf-8"))
+    for rec_dict in raw_json["records"]:
+        assert "k_analytic" not in rec_dict
+        assert "criteria_bias" not in rec_dict
+        assert "numerical_error" not in rec_dict
+
+    # Kemas ke zip hanya dengan search batch (dan bersama run mentah)
+    zip_only_search = tmp_path / "search_only.zip"
+    package_raw_dataset(data_dir=tmp_path, output_path=zip_only_search)
+    with zipfile.ZipFile(zip_only_search, "r") as zf:
+        assert zf.namelist() == [f"data/runs/{written_path.name}"]
+
+    ic = make_initial_condition(SUN_EARTH, k=1.0)
+    m_run = write_run("e3a", simulate(ic, N=20, orbits=1.0), data_dir=tmp_path)
+    zip_combined = tmp_path / "combined.zip"
+    package_raw_dataset(data_dir=tmp_path, output_path=zip_combined)
+    with zipfile.ZipFile(zip_combined, "r") as zf:
+        assert sorted(zf.namelist()) == sorted(
+            [
+                f"data/runs/{m_run.run_id}/{TRAJECTORY_FILENAME}",
+                f"data/runs/{m_run.run_id}/{METADATA_FILENAME}",
+                f"data/runs/{written_path.name}",
+            ]
+        )
+
+
+def test_read_search_batch_rejects_invalid_payloads(tmp_path: Path) -> None:
+    rec = SearchRecord(
+        sub_experiment="e3b_1",
+        kind="circular",
+        scenario="sun_earth",
+        GM=SUN_EARTH.GM,
+        r0=SUN_EARTH.r0,
+        R_central=SUN_EARTH.R_central,
+        integrator="verlet",
+        N=100,
+        dt_s=SUN_EARTH.T_ref / 100.0,
+        r_max_factor=50.0,
+        r_max=50.0 * SUN_EARTH.r0,
+        t_end_s=2.0 * SUN_EARTH.T_ref,
+        t_end_factor=None,
+        ref_periods=2.0,
+        k_bracket_low=0.9,
+        k_bracket_high=1.1,
+        tol=1e-6,
+        k_found=1.0,
+        k_low_final=0.9999995,
+        k_high_final=1.0000005,
+        bracket_width=1e-6,
+        objective_value=0.0,
+        k_found_termination="t_end",
+        n_iterations=20,
+        n_evaluations=22,
+        is_richardson_companion=False,
+        run_id="e3b_1__sun_earth__k1.0__verlet__N100",
+    )
+    batch = build_search_batch("e3b", "Uji validasi", (rec,))
+    path = write_search_batch(batch, data_dir=tmp_path)
+    base_data = json.loads(path.read_text(encoding="utf-8"))
+
+    # 1. Records kosong
+    bad_empty = dict(base_data, records=[])
+    bad_path = tmp_path / "bad.json"
+    bad_path.write_text(json.dumps(bad_empty), encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_search_batch(bad_path)
+
+    # 2. Mutasi berbagai field record tidak sah
+    mutations: list[dict[str, object]] = [
+        {"kind": "parabolic_unknown"},
+        {"integrator": "leapfrog"},
+        {"k_found_termination": "done"},
+        {"N": 0},
+        {"k_bracket_low": 1.1, "k_bracket_high": 0.9},
+        {"k_found": -1.0},
+        {"r_max_factor": 1.0},
+    ]
+    for patch in mutations:
+        mutated_rec = dict(base_data["records"][0], **patch)
+        payload = dict(base_data, records=[mutated_rec])
+        bad_path.write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises((ValueError, TypeError)):
+            read_search_batch(bad_path)
+
+    # 3. Field wajib hilang
+    missing_rec = dict(base_data["records"][0])
+    missing_rec.pop("run_id")
+    bad_path.write_text(json.dumps(dict(base_data, records=[missing_rec])), encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_search_batch(bad_path)
+

@@ -10,6 +10,7 @@ from orbitsim.constants import AU, EARTH_LEO, GM_SUN, R_EARTH, R_SUN, SUN_EARTH,
 from orbitsim.initial_conditions import (
     classify_orbit,
     collision_k_threshold,
+    escape_k_threshold,
     k_to_v0,
     make_initial_condition,
     v0_to_k,
@@ -179,3 +180,28 @@ def test_analytic_collision_thresholds_for_earth_leo_and_sun_earth() -> None:
 
     assert make_initial_condition(SUN_EARTH, k=0.097).collides_analytically is False
     assert make_initial_condition(SUN_EARTH, k=0.5).collides_analytically is False
+
+
+def test_analytic_escape_k_threshold_and_round_trip() -> None:
+    assert escape_k_threshold(50.0) == pytest.approx(1.40028008402801, rel=1e-12)
+    assert escape_k_threshold(50.0) == pytest.approx(1.40028, abs=1e-5)
+
+    factors = (10.0, 20.0, 50.0, 100.0, 200.0)
+    thresholds = [escape_k_threshold(f) for f in factors]
+    for f, k_star in zip(factors, thresholds, strict=True):
+        expected = math.sqrt(2.0 * f / (f + 1.0))
+        assert k_star == pytest.approx(expected, rel=1e-15)
+        assert k_star < math.sqrt(2.0)
+        ic = make_initial_condition(SUN_EARTH, k=k_star)
+        assert ic.orbit_class == "elliptic"
+        assert ic.r_a == pytest.approx(f * AU, rel=1e-12)
+
+    assert thresholds == sorted(thresholds)
+    assert len(set(thresholds)) == len(factors)
+
+
+@pytest.mark.parametrize("bad_factor", [1.0, 0.5, 0.0, -10.0, math.nan, math.inf, True])
+def test_escape_k_threshold_rejects_invalid_r_max_factor(bad_factor: object) -> None:
+    with pytest.raises((ValueError, TypeError)):
+        escape_k_threshold(bad_factor)  # type: ignore[arg-type]
+
