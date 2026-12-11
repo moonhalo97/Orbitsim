@@ -41,6 +41,30 @@ def test_build_parser_parses_subcommands_and_options() -> None:
     assert args_pkg_short.data_dir == Path("/tmp/d")
     assert args_pkg_short.output == Path("/tmp/out.zip")
 
+    args_plot = parser.parse_args(["plot", "F1"])
+    assert args_plot.command == "plot"
+    assert args_plot.figure == "F1"
+    assert args_plot.poster is False
+    assert args_plot.derived_dir == Path("data") / "derived"
+    assert args_plot.figures_dir == Path("figures")
+
+    args_plot_poster = parser.parse_args(
+        [
+            "plot",
+            "all",
+            "--poster",
+            "--derived-dir",
+            "/tmp/der",
+            "--figures-dir",
+            "/tmp/figs",
+        ]
+    )
+    assert args_plot_poster.command == "plot"
+    assert args_plot_poster.figure == "all"
+    assert args_plot_poster.poster is True
+    assert args_plot_poster.derived_dir == Path("/tmp/der")
+    assert args_plot_poster.figures_dir == Path("/tmp/figs")
+
 
 def test_cli_smoke_workflow_run_analyze_package(
     tmp_path: Path,
@@ -300,6 +324,118 @@ r_max_factor: 50
     assert (data_dir / DERIVED_SUBDIR / "summary.md").is_file()
 
 
+def test_cli_smoke_plot_f1_to_f5_and_all_without_runs_dir(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfgs = {
+        "e1a": """\
+id: e1a
+description: CLI plot smoke E1a
+integrator: verlet
+N: 40
+r_max_factor: 15
+runs:
+  - scenario: sun_earth
+    k: [0.7, 1.0, 1.2]
+    t_end: {orbits: 1}
+  - scenario: earth_leo
+    k: [1.0, 0.95]
+    t_end: {orbits: 1}
+""",
+        "e1b": """\
+id: e1b
+description: CLI plot smoke E1b
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 20
+t_end: {orbits: 2}
+r_max_factor: 50
+""",
+        "e2a": """\
+id: e2a
+description: CLI plot smoke E2a
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 20
+t_end: {orbits: 5}
+r_max_factor: 50
+""",
+        "e2b": """\
+id: e2b
+description: CLI plot smoke E2b
+scenario: sun_earth
+k: [0.7, 1.0]
+integrator: verlet
+N: 40
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        "e2c": """\
+id: e2c
+description: CLI plot smoke E2c
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 40
+t_end: {orbits: 1}
+r_max_factor: 50
+output_stride: 1
+""",
+    }
+    data_dir = tmp_path / "data"
+    for exp_id, text in cfgs.items():
+        cfg = tmp_path / f"{exp_id}_plot_cli.yaml"
+        cfg.write_text(text, encoding="utf-8")
+        assert main(["run", str(cfg), "--data-dir", str(data_dir)]) == 0
+    for exp_id in ("e1a", "e1b", "e2a", "e2b", "e2c"):
+        assert main(["analyze", exp_id, "--data-dir", str(data_dir)]) == 0
+
+    # Isolasi ADR 0003: hapus seluruh data mentah sebelum menjalankan CLI plot
+    shutil.rmtree(data_dir / RUNS_SUBDIR)
+    assert not (data_dir / RUNS_SUBDIR).exists()
+
+    derived_dir = data_dir / DERIVED_SUBDIR
+    figures_dir = tmp_path / "figures"
+    capsys.readouterr()
+
+    for fig_id in ("F1", "F2", "F3", "F4", "F5"):
+        assert main(
+            [
+                "plot",
+                fig_id,
+                "--derived-dir",
+                str(derived_dir),
+                "--figures-dir",
+                str(figures_dir),
+            ]
+        ) == 0
+        out = capsys.readouterr().out
+        assert f"{fig_id}.pdf" in out
+        assert f"{fig_id}.png" in out
+        assert (figures_dir / f"{fig_id}.pdf").is_file()
+        assert (figures_dir / f"{fig_id}.png").is_file()
+
+    assert main(
+        [
+            "plot",
+            "all",
+            "--poster",
+            "--derived-dir",
+            str(derived_dir),
+            "--figures-dir",
+            str(figures_dir),
+        ]
+    ) == 0
+    out_poster = capsys.readouterr().out
+    assert "poster" in out_poster.lower()
+    for fig_id in ("F1", "F2", "F3", "F4", "F5"):
+        assert (figures_dir / f"{fig_id}_poster.pdf").is_file()
+        assert (figures_dir / f"{fig_id}_poster.png").is_file()
+
+
 def test_cli_returns_nonzero_on_error_cases(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -308,6 +444,9 @@ def test_cli_returns_nonzero_on_error_cases(
     assert main(["run", str(missing_cfg), "--data-dir", str(tmp_path)]) == 1
     assert main(["analyze", "unknown_exp", "--data-dir", str(tmp_path)]) == 1
     assert main(["package", "--data-dir", str(tmp_path), "--output", str(tmp_path / "x.zip")]) == 1
+    assert main(["plot", "F99", "--derived-dir", str(tmp_path), "--figures-dir", str(tmp_path)]) == 1
+    assert main(["plot", "F6", "--derived-dir", str(tmp_path), "--figures-dir", str(tmp_path)]) == 1
+    assert main(["plot", "all", "--derived-dir", str(tmp_path), "--figures-dir", str(tmp_path)]) == 1
 
     captured = capsys.readouterr()
     assert len(captured.err.strip()) > 0
@@ -323,6 +462,7 @@ def test_cli_subprocess_module_and_console_script_help(tmp_path: Path) -> None:
     assert proc_mod.returncode == 0
     assert "run" in proc_mod.stdout
     assert "analyze" in proc_mod.stdout
+    assert "plot" in proc_mod.stdout
     assert "package" in proc_mod.stdout
 
     orbitsim_bin = shutil.which("orbitsim")
@@ -339,7 +479,7 @@ def test_cli_subprocess_module_and_console_script_help(tmp_path: Path) -> None:
     cfg = tmp_path / "mini.yaml"
     cfg.write_text(
         """\
-id: e1b
+id: e1a
 description: Subprocess wiring smoke test
 scenario: sun_earth
 k: 1.0
@@ -357,4 +497,35 @@ t_end: {orbits: 1}
         check=False,
     )
     assert proc_run.returncode == 0
-    assert (data_dir / RUNS_SUBDIR / "e1b__sun_earth__k1.0__verlet__N10").is_dir()
+    assert (data_dir / RUNS_SUBDIR / "e1a__sun_earth__k1.0__verlet__N10").is_dir()
+
+    proc_analyze = subprocess.run(
+        [sys.executable, "-m", "orbitsim", "analyze", "e1a", "--data-dir", str(data_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_analyze.returncode == 0
+    shutil.rmtree(data_dir / RUNS_SUBDIR)
+
+    figs_dir = tmp_path / "sub_figs"
+    proc_plot = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "orbitsim",
+            "plot",
+            "F1",
+            "--poster",
+            "--derived-dir",
+            str(data_dir / DERIVED_SUBDIR),
+            "--figures-dir",
+            str(figs_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_plot.returncode == 0
+    assert (figs_dir / "F1_poster.pdf").is_file()
+    assert (figs_dir / "F1_poster.png").is_file()
