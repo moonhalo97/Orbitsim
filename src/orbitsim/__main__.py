@@ -44,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_parser.add_argument(
         "experiment",
         type=str,
-        help="ID eksperimen yang dianalisis (mis. e1a, e1b, e2a, e2b, e2c, e2d) atau 'all'.",
+        help="ID eksperimen yang dianalisis (mis. e1a, e1b, e2a..e2d, e3a, e3b) atau 'all'.",
     )
     analyze_parser.add_argument(
         "--data-dir",

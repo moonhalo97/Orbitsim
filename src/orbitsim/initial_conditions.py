@@ -49,6 +49,18 @@ def collision_k_threshold(scenario: Scenario) -> float:
     return math.sqrt(2.0 * scenario.R_central / (scenario.r0 + scenario.R_central))
 
 
+def escape_k_threshold(r_max_factor: float) -> float:
+    """Ambang lepas teoretis kriteria r_maks/r0: k*_ana = sqrt(2 f / (f + 1))."""
+    if isinstance(r_max_factor, bool):
+        raise TypeError(
+            f"r_max_factor harus berupa angka > 1.0, bukan bool ({r_max_factor!r})."
+        )
+    factor = float(r_max_factor)
+    if not (math.isfinite(factor) and factor > 1.0):
+        raise ValueError(f"r_max_factor harus bernilai berhingga > 1.0, diterima {r_max_factor!r}.")
+    return math.sqrt((2.0 * factor) / (factor + 1.0))
+
+
 @dataclass(frozen=True, slots=True)
 class InitialCondition:
     """Kondisi awal di apsis beserta besaran analitik awal untuk satu run."""
@@ -160,6 +172,7 @@ __all__ = [
     "OrbitClass",
     "classify_orbit",
     "collision_k_threshold",
+    "escape_k_threshold",
     "k_to_v0",
     "make_initial_condition",
     "v0_to_k",

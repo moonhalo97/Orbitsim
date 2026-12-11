@@ -8,10 +8,11 @@ import math
 import re
 import subprocess
 import zipfile
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -24,8 +25,11 @@ from orbitsim.simulate import SimulationResult, TerminationReason
 TRAJECTORY_COLUMNS: tuple[str, ...] = ("t", "x", "y", "vx", "vy")
 TRAJECTORY_FILENAME: str = "trajectory.csv"
 METADATA_FILENAME: str = "meta.json"
+SEARCH_RESULTS_SUFFIX: str = "__searches.json"
 RUNS_SUBDIR: str = "runs"
 DERIVED_SUBDIR: str = "derived"
+
+SearchKind = Literal["circular", "escape_threshold"]
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _VALID_ORBIT_CLASSES: frozenset[str] = frozenset(
@@ -34,6 +38,7 @@ _VALID_ORBIT_CLASSES: frozenset[str] = frozenset(
 _VALID_TERMINATION_REASONS: frozenset[str] = frozenset(
     {"t_end", "escaped", "collision", "apocenter_reached"}
 )
+_VALID_SEARCH_KINDS: frozenset[str] = frozenset({"circular", "escape_threshold"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +93,52 @@ class RawRun:
     y: npt.NDArray[np.float64]
     vx: npt.NDArray[np.float64]
     vy: npt.NDArray[np.float64]
+
+
+@dataclass(frozen=True, slots=True)
+class SearchRecord:
+    """Keluaran mentah satu pencarian numerik kondisi awal (tanpa tolok ukur analitik)."""
+
+    sub_experiment: str
+    kind: SearchKind
+    scenario: str
+    GM: float
+    r0: float
+    R_central: float
+    integrator: IntegratorName
+    N: int
+    dt_s: float
+    r_max_factor: float
+    r_max: float
+    t_end_s: float
+    t_end_factor: float | None
+    ref_periods: float | None
+    k_bracket_low: float
+    k_bracket_high: float
+    tol: float
+    k_found: float
+    k_low_final: float
+    k_high_final: float
+    bracket_width: float
+    objective_value: float | None
+    k_found_termination: TerminationReason
+    n_iterations: int
+    n_evaluations: int
+    is_richardson_companion: bool
+    run_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class SearchResults:
+    """Kumpulan rekaman pencarian numerik mentah untuk satu eksperimen beserta provenance git."""
+
+    experiment: str
+    description: str
+    records: tuple[SearchRecord, ...]
+    git_commit: str
+    git_dirty: bool
+    created_at: str
+    orbitsim_version: str
 
 
 def _validate_token(name: str, value: str) -> str:
@@ -175,6 +226,30 @@ def get_git_provenance(repo_dir: Path | str | None = None) -> tuple[str, bool]:
     return ("unknown", False)
 
 
+def _resolve_git_provenance(
+    git_commit: str | None,
+    git_dirty: bool | None,
+    created_at: str | None,
+) -> tuple[str, bool, str]:
+    if git_commit is None or git_dirty is None:
+        detected_commit, detected_dirty = get_git_provenance()
+        commit_val = detected_commit if git_commit is None else git_commit
+        dirty_val = detected_dirty if git_dirty is None else git_dirty
+    else:
+        commit_val = git_commit
+        dirty_val = git_dirty
+
+    if not isinstance(commit_val, str) or not commit_val.strip():
+        raise ValueError("git_commit tidak boleh kosong.")
+
+    timestamp = (
+        datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        if created_at is None
+        else created_at
+    )
+    return commit_val, bool(dirty_val), timestamp
+
+
 def build_run_metadata(
     experiment: str,
     result: SimulationResult,
@@ -192,22 +267,8 @@ def build_run_metadata(
         integrator=result.integrator,
         N=result.N,
     )
-
-    if git_commit is None or git_dirty is None:
-        detected_commit, detected_dirty = get_git_provenance()
-        commit_val = detected_commit if git_commit is None else git_commit
-        dirty_val = detected_dirty if git_dirty is None else git_dirty
-    else:
-        commit_val = git_commit
-        dirty_val = git_dirty
-
-    if not isinstance(commit_val, str) or not commit_val.strip():
-        raise ValueError("git_commit tidak boleh kosong.")
-
-    timestamp = (
-        datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        if created_at is None
-        else created_at
+    commit_val, dirty_val, timestamp = _resolve_git_provenance(
+        git_commit, git_dirty, created_at
     )
 
     analytic = AnalyticMetadata(
@@ -512,6 +573,248 @@ def read_run(run_dir: Path | str) -> RawRun:
     return RawRun(metadata=metadata, t=t, x=x, y=y, vx=vx, vy=vy)
 
 
+def search_results_path(
+    experiment: str,
+    *,
+    data_dir: Path | str = Path("data"),
+) -> Path:
+    """Kembalikan path berkas JSON hasil pencarian mentah untuk satu eksperimen."""
+    exp_tok = _validate_token("experiment", experiment)
+    return Path(data_dir) / RUNS_SUBDIR / f"{exp_tok}{SEARCH_RESULTS_SUFFIX}"
+
+
+def _validate_non_negative_int(name: str, value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} harus berupa bilangan bulat >= 0, diterima {value!r}.")
+    return value
+
+
+def _validate_non_negative_finite(name: str, value: float) -> float:
+    val = float(value)
+    if isinstance(value, bool) or not (math.isfinite(val) and val >= 0.0):
+        raise ValueError(f"{name} harus bernilai >= 0 dan berhingga, diterima {value!r}.")
+    return val
+
+
+def _parse_search_record_dict(raw: object, source: Path, index: int) -> SearchRecord:
+    label = f"records[{index}] ({source})"
+    rec = _require_mapping(raw, label)
+
+    sub_experiment = _validate_token(
+        "sub_experiment", _require_str(rec, "sub_experiment", label)
+    )
+    kind_str = _require_str(rec, "kind", label)
+    if kind_str not in _VALID_SEARCH_KINDS:
+        raise ValueError(f"Nilai kind tidak dikenal pada {label}: {kind_str!r}.")
+
+    scenario = _validate_token("scenario", _require_str(rec, "scenario", label))
+    integrator_str = _require_str(rec, "integrator", label)
+    if integrator_str not in INTEGRATORS:
+        raise ValueError(f"Nilai integrator tidak dikenal pada {label}: {integrator_str!r}.")
+
+    termination_str = _require_str(rec, "k_found_termination", label)
+    if termination_str not in _VALID_TERMINATION_REASONS:
+        raise ValueError(
+            f"Nilai k_found_termination tidak dikenal pada {label}: {termination_str!r}."
+        )
+
+    gm = _validate_positive_finite("GM", _require_finite_float(rec, "GM", label))
+    r0 = _validate_positive_finite("r0", _require_finite_float(rec, "r0", label))
+    r_central = _validate_positive_finite(
+        "R_central", _require_finite_float(rec, "R_central", label)
+    )
+    n_val = _validate_positive_int("N", _require_int(rec, "N", label))
+    dt_s = _validate_positive_finite("dt_s", _require_finite_float(rec, "dt_s", label))
+    r_max_factor = _validate_positive_finite(
+        "r_max_factor", _require_finite_float(rec, "r_max_factor", label)
+    )
+    if r_max_factor <= 1.0:
+        raise ValueError(f"r_max_factor harus > 1.0 pada {label}, diterima {r_max_factor}.")
+    r_max = _validate_positive_finite("r_max", _require_finite_float(rec, "r_max", label))
+    if r_max <= r0:
+        raise ValueError(f"r_max ({r_max}) harus > r0 ({r0}) pada {label}.")
+
+    t_end_s = _validate_positive_finite("t_end_s", _require_finite_float(rec, "t_end_s", label))
+    t_end_factor_raw = _require_optional_finite_float(rec, "t_end_factor", label)
+    t_end_factor = (
+        None
+        if t_end_factor_raw is None
+        else _validate_positive_finite("t_end_factor", t_end_factor_raw)
+    )
+    ref_periods_raw = _require_optional_finite_float(rec, "ref_periods", label)
+    ref_periods = (
+        None
+        if ref_periods_raw is None
+        else _validate_positive_finite("ref_periods", ref_periods_raw)
+    )
+
+    k_bracket_low = _validate_positive_finite(
+        "k_bracket_low", _require_finite_float(rec, "k_bracket_low", label)
+    )
+    k_bracket_high = _validate_positive_finite(
+        "k_bracket_high", _require_finite_float(rec, "k_bracket_high", label)
+    )
+    if k_bracket_low >= k_bracket_high:
+        raise ValueError(
+            f"k_bracket_low ({k_bracket_low}) harus < k_bracket_high ({k_bracket_high}) pada {label}."
+        )
+
+    tol = _validate_positive_finite("tol", _require_finite_float(rec, "tol", label))
+    k_found = _validate_positive_finite("k_found", _require_finite_float(rec, "k_found", label))
+    k_low_final = _validate_positive_finite(
+        "k_low_final", _require_finite_float(rec, "k_low_final", label)
+    )
+    k_high_final = _validate_positive_finite(
+        "k_high_final", _require_finite_float(rec, "k_high_final", label)
+    )
+    if k_low_final > k_high_final:
+        raise ValueError(
+            f"k_low_final ({k_low_final}) tidak boleh > k_high_final ({k_high_final}) pada {label}."
+        )
+
+    bracket_width = _validate_non_negative_finite(
+        "bracket_width", _require_finite_float(rec, "bracket_width", label)
+    )
+    obj_raw = _require_optional_finite_float(rec, "objective_value", label)
+    objective_value = (
+        None if obj_raw is None else _validate_non_negative_finite("objective_value", obj_raw)
+    )
+
+    n_iterations = _validate_non_negative_int(
+        "n_iterations", _require_int(rec, "n_iterations", label)
+    )
+    n_evaluations = _validate_positive_int(
+        "n_evaluations", _require_int(rec, "n_evaluations", label)
+    )
+    is_companion = _require_bool(rec, "is_richardson_companion", label)
+    run_id = _require_str(rec, "run_id", label)
+
+    return SearchRecord(
+        sub_experiment=sub_experiment,
+        kind=cast(SearchKind, kind_str),
+        scenario=scenario,
+        GM=gm,
+        r0=r0,
+        R_central=r_central,
+        integrator=cast(IntegratorName, integrator_str),
+        N=n_val,
+        dt_s=dt_s,
+        r_max_factor=r_max_factor,
+        r_max=r_max,
+        t_end_s=t_end_s,
+        t_end_factor=t_end_factor,
+        ref_periods=ref_periods,
+        k_bracket_low=k_bracket_low,
+        k_bracket_high=k_bracket_high,
+        tol=tol,
+        k_found=k_found,
+        k_low_final=k_low_final,
+        k_high_final=k_high_final,
+        bracket_width=bracket_width,
+        objective_value=objective_value,
+        k_found_termination=cast(TerminationReason, termination_str),
+        n_iterations=n_iterations,
+        n_evaluations=n_evaluations,
+        is_richardson_companion=is_companion,
+        run_id=run_id,
+    )
+
+
+def _parse_search_results_dict(raw: object, source: Path) -> SearchResults:
+    label = f"search_results ({source})"
+    root = _require_mapping(raw, label)
+    experiment = _validate_token("experiment", _require_str(root, "experiment", label))
+    description = _require_str(root, "description", label)
+
+    if "records" not in root:
+        raise ValueError(f"Field wajib 'records' hilang dari {label}.")
+    raw_records = root["records"]
+    if not isinstance(raw_records, (list, tuple)) or not raw_records:
+        raise ValueError(f"Field 'records' pada {label} harus berupa daftar tidak kosong.")
+
+    parsed_records = tuple(
+        _parse_search_record_dict(entry, source, idx) for idx, entry in enumerate(raw_records)
+    )
+
+    return SearchResults(
+        experiment=experiment,
+        description=description,
+        records=parsed_records,
+        git_commit=_require_str(root, "git_commit", label),
+        git_dirty=_require_bool(root, "git_dirty", label),
+        created_at=_require_str(root, "created_at", label),
+        orbitsim_version=_require_str(root, "orbitsim_version", label),
+    )
+
+
+def build_search_results(
+    experiment: str,
+    description: str,
+    records: Sequence[SearchRecord],
+    *,
+    git_commit: str | None = None,
+    git_dirty: bool | None = None,
+    created_at: str | None = None,
+) -> SearchResults:
+    """Susun SearchResults tervalidasi beserta metadata provenance git."""
+    commit_val, dirty_val, timestamp = _resolve_git_provenance(
+        git_commit, git_dirty, created_at
+    )
+    payload: dict[str, object] = {
+        "experiment": experiment,
+        "description": description,
+        "records": [asdict(rec) for rec in records],
+        "git_commit": commit_val,
+        "git_dirty": dirty_val,
+        "created_at": timestamp,
+        "orbitsim_version": __version__,
+    }
+    return _parse_search_results_dict(payload, Path("<memory>"))
+
+
+def write_search_results(
+    results: SearchResults,
+    *,
+    data_dir: Path | str = Path("data"),
+) -> Path:
+    """Tulis kumpulan hasil pencarian numerik mentah ke data_dir/runs/<exp>__searches.json."""
+    out_path = search_results_path(results.experiment, data_dir=data_dir)
+    payload = asdict(results)
+    validated = _parse_search_results_dict(payload, out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(asdict(validated), indent=2, allow_nan=False) + "\n"
+    out_path.write_text(text, encoding="utf-8")
+    return out_path
+
+
+def read_search_results(results_path: Path | str) -> SearchResults:
+    """Baca dan validasi berkas hasil pencarian mentah (*__searches.json) dari disk."""
+    path = Path(results_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Berkas hasil pencarian tidak ditemukan: {path}")
+    raw: object = json.loads(path.read_text(encoding="utf-8"))
+    return _parse_search_results_dict(raw, path)
+
+
+def list_search_results(
+    *,
+    data_dir: Path | str = Path("data"),
+    experiment: str | None = None,
+) -> list[Path]:
+    """Daftarkan seluruh berkas hasil pencarian mentah (*__searches.json) di data_dir/runs."""
+    if experiment is not None:
+        candidate = search_results_path(experiment, data_dir=data_dir)
+        return [candidate] if candidate.is_file() else []
+
+    runs_dir = Path(data_dir) / RUNS_SUBDIR
+    if not runs_dir.is_dir():
+        return []
+    return sorted(
+        (p for p in runs_dir.iterdir() if p.is_file() and p.name.endswith(SEARCH_RESULTS_SUFFIX)),
+        key=lambda p: p.name,
+    )
+
+
 def list_runs(
     *,
     data_dir: Path | str = Path("data"),
@@ -544,7 +847,8 @@ def package_raw_dataset(
 ) -> Path:
     """Kemas seluruh data mentah di data_dir/runs ke arsip zip siap rilis GitHub."""
     run_dirs = list_runs(data_dir=data_dir)
-    if not run_dirs:
+    search_files = list_search_results(data_dir=data_dir)
+    if not run_dirs and not search_files:
         raise FileNotFoundError(
             f"Tidak ada data mentah run ditemukan di {Path(data_dir) / RUNS_SUBDIR}."
         )
@@ -560,6 +864,11 @@ def package_raw_dataset(
                 src = run_dir / fname
                 arcname = f"data/{RUNS_SUBDIR}/{run_dir.name}/{fname}"
                 zf.write(src, arcname=arcname)
+        for search_file in search_files:
+            # Validasi berkas pencarian mentah sebelum dikemas
+            read_search_results(search_file)
+            arcname = f"data/{RUNS_SUBDIR}/{search_file.name}"
+            zf.write(search_file, arcname=arcname)
 
     return out_path
 
@@ -568,18 +877,27 @@ __all__ = [
     "DERIVED_SUBDIR",
     "METADATA_FILENAME",
     "RUNS_SUBDIR",
+    "SEARCH_RESULTS_SUFFIX",
     "TRAJECTORY_COLUMNS",
     "TRAJECTORY_FILENAME",
     "AnalyticMetadata",
     "RawRun",
     "RunMetadata",
+    "SearchKind",
+    "SearchRecord",
+    "SearchResults",
     "TerminationReason",
     "build_run_metadata",
+    "build_search_results",
     "format_k_token",
     "get_git_provenance",
     "list_runs",
+    "list_search_results",
     "make_run_id",
     "package_raw_dataset",
     "read_run",
+    "read_search_results",
+    "search_results_path",
     "write_run",
+    "write_search_results",
 ]

@@ -1,0 +1,12 @@
+id: e3a
+description: Sapuan 10 variasi rasio kecepatan k pada skenario Matahari-Bumi
+integrator: verlet
+N: 2000
+r_max_factor: 50
+runs:
+  - scenario: sun_earth
+    k: [0.5, 0.7, 0.9, 1.0, 1.1, 1.2, 1.3]
+    t_end: {orbits: 3}
+  - scenario: sun_earth
+    k: [sqrt2, 1.5, 1.8]
+    t_end: {ref_periods: 40}

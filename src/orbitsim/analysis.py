@@ -8,22 +8,31 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple, TextIO
 
 import numpy as np
 import numpy.typing as npt
 
 from orbitsim.constants import Scenario
-from orbitsim.initial_conditions import InitialCondition, OrbitClass, make_initial_condition
+from orbitsim.initial_conditions import (
+    InitialCondition,
+    OrbitClass,
+    escape_k_threshold,
+    make_initial_condition,
+)
 from orbitsim.integrators import IntegratorName
 from orbitsim.io import (
     DERIVED_SUBDIR,
     METADATA_FILENAME,
     RawRun,
     RunMetadata,
+    SearchKind,
     TerminationReason,
     format_k_token,
     list_runs,
     read_run,
+    read_search_results,
+    search_results_path,
 )
 from orbitsim.kepler import analytic_states, conic_radius
 from orbitsim.physics import (
@@ -36,6 +45,7 @@ PARABOLIC_ENERGY_TOL: float = 1e-3
 CIRCULAR_TOL: float = 1e-2
 E2B_CONIC_TARGET: float = 1e-3
 E2B_OSCULATING_TARGET: float = 1e-3
+E3A_RESIDUAL_TARGET: float = 1e-3
 KEPLER2_SECTOR_COUNT: int = 12
 _E2B_SOURCE_EXPERIMENTS: tuple[str, ...] = ("e2b", "e1a", "e3a")
 
@@ -45,6 +55,8 @@ F3_FILENAME: str = "F3.csv"
 F4_FILENAME: str = "F4.csv"
 F5_FILENAME: str = "F5.csv"
 F6_FILENAME: str = "F6.csv"
+F7_FILENAME: str = "F7.csv"
+F8_FILENAME: str = "F8.csv"
 F10_FILENAME: str = "F10.csv"
 
 F1_COLUMNS: tuple[str, ...] = (
@@ -216,6 +228,77 @@ F6_COLUMNS: tuple[str, ...] = (
     "GM_measured",
     "sigma_GM",
     "GM_rel_err",
+    "git_commit",
+)
+
+F7_COLUMNS: tuple[str, ...] = (
+    "row_type",
+    "run_id",
+    "scenario",
+    "k",
+    "integrator",
+    "N",
+    "orbit_class",
+    "termination_reason",
+    "r0_m",
+    "GM",
+    "e_analytic",
+    "e_sim",
+    "e_residual",
+    "e_rel_err",
+    "inv_a_analytic_m_inv",
+    "inv_a_sim_m_inv",
+    "inv_a_residual_m_inv",
+    "inv_a_rel_err",
+    "rp_analytic_m",
+    "rp_sim_m",
+    "rp_residual_m",
+    "rp_rel_err",
+    "ra_analytic_m",
+    "ra_sim_m",
+    "ra_residual_m",
+    "ra_rel_err",
+    "T_analytic_s",
+    "T_sim_s",
+    "T_residual_s",
+    "T_rel_err",
+    "eps_analytic_J_kg",
+    "eps_sim_J_kg",
+    "eps_residual_J_kg",
+    "eps_rel_err",
+    "max_abs_rel_residual",
+    "meets_target",
+    "calibration_note",
+    "git_commit",
+)
+
+F8_COLUMNS: tuple[str, ...] = (
+    "row_type",
+    "sub_experiment",
+    "kind",
+    "scenario",
+    "integrator",
+    "N",
+    "r_max_factor",
+    "r_max_m",
+    "tol",
+    "k_true",
+    "k_analytic",
+    "k_num",
+    "criteria_bias",
+    "abs_criteria_bias",
+    "numerical_error",
+    "abs_numerical_error",
+    "total_error",
+    "abs_total_error",
+    "u_richardson",
+    "richardson_pair_N",
+    "bracket_width",
+    "objective_value",
+    "k_found_termination",
+    "n_iterations",
+    "n_evaluations",
+    "run_id",
     "git_commit",
 )
 
@@ -522,6 +605,113 @@ class E2dAnalysisResult:
         return (self.derived_csv,)
 
 
+@dataclass(frozen=True, slots=True)
+class E3aRunSummary:
+    """Ringkasan teori vs simulasi dan residual untuk satu run sapuan k (E3a)."""
+
+    run_id: str
+    scenario: str
+    k: float
+    integrator: IntegratorName
+    N: int
+    orbit_class: OrbitClass
+    termination_reason: TerminationReason
+    e_analytic: float
+    e_sim: float
+    e_residual: float
+    e_rel_err: float | None
+    inv_a_analytic_m_inv: float
+    inv_a_sim_m_inv: float
+    inv_a_residual_m_inv: float
+    inv_a_rel_err: float
+    rp_analytic_m: float
+    rp_sim_m: float
+    rp_residual_m: float
+    rp_rel_err: float
+    ra_analytic_m: float | None
+    ra_sim_m: float | None
+    ra_residual_m: float | None
+    ra_rel_err: float | None
+    T_analytic_s: float | None
+    T_sim_s: float | None
+    T_residual_s: float | None
+    T_rel_err: float | None
+    eps_analytic_J_kg: float
+    eps_sim_J_kg: float
+    eps_residual_J_kg: float
+    eps_rel_err: float
+    max_abs_rel_residual: float
+    meets_target: bool
+    calibration_note: str
+
+
+@dataclass(frozen=True, slots=True)
+class E3aAnalysisResult:
+    """Keluaran analisis eksperimen E3a beserta path data turunan F7.csv."""
+
+    experiment: str
+    derived_csv: Path
+    runs: tuple[E3aRunSummary, ...]
+    eps_changes_sign_at_sqrt2: bool
+
+    @property
+    def derived_files(self) -> tuple[Path, ...]:
+        """Daftar berkas data turunan yang dihasilkan."""
+        return (self.derived_csv,)
+
+
+@dataclass(frozen=True, slots=True)
+class E3bSearchSummary:
+    """Ringkasan pencarian E3b beserta pemisahan bias kriteria dan galat numerik."""
+
+    sub_experiment: str
+    kind: SearchKind
+    scenario: str
+    integrator: IntegratorName
+    N: int
+    r_max_factor: float
+    r_max_m: float
+    tol: float
+    k_true: float
+    k_analytic: float
+    k_num: float
+    criteria_bias: float
+    abs_criteria_bias: float
+    numerical_error: float
+    abs_numerical_error: float
+    total_error: float
+    abs_total_error: float
+    u_richardson: float | None
+    richardson_pair_N: int | None
+    bracket_width: float
+    objective_value: float | None
+    k_found_termination: TerminationReason
+    n_iterations: int
+    n_evaluations: int
+    run_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class E3bAnalysisResult:
+    """Keluaran analisis eksperimen E3b beserta path data turunan F8.csv."""
+
+    experiment: str
+    derived_csv: Path
+    summaries: tuple[E3bSearchSummary, ...]
+
+    def by_sub_experiment(self) -> dict[str, tuple[E3bSearchSummary, ...]]:
+        """Kelompokkan ringkasan E3b berdasarkan ID sub-eksperimen (e3b_1, e3b_2, e3b_3)."""
+        grouped: dict[str, list[E3bSearchSummary]] = {}
+        for item in self.summaries:
+            grouped.setdefault(item.sub_experiment, []).append(item)
+        return {k: tuple(v) for k, v in grouped.items()}
+
+    @property
+    def derived_files(self) -> tuple[Path, ...]:
+        """Daftar berkas data turunan yang dihasilkan."""
+        return (self.derived_csv,)
+
+
 AnalysisResult = (
     E1aAnalysisResult
     | E1bAnalysisResult
@@ -529,6 +719,8 @@ AnalysisResult = (
     | E2bAnalysisResult
     | E2cAnalysisResult
     | E2dAnalysisResult
+    | E3aAnalysisResult
+    | E3bAnalysisResult
 )
 
 
@@ -1820,6 +2012,503 @@ def analyze_e2d(*, data_dir: Path | str = Path("data")) -> E2dAnalysisResult:
     )
 
 
+def _e3a_calibration_note(checks: Sequence[tuple[str, float | None]]) -> str:
+    exceeded = [
+        name
+        for name, err in checks
+        if err is not None and abs(err) >= E3A_RESIDUAL_TARGET
+    ]
+    if not exceeded:
+        return ""
+    return f"deviasi residual melampaui target 1e-3 pada: {', '.join(exceeded)}"
+
+
+def _write_e3a_analytic_curves(
+    fh: TextIO,
+    raw_runs: list[RawRun],
+) -> None:
+    # Emit kurva teori mulus per skenario unik dengan cabang terikat berhenti sebelum sqrt(2)
+    by_scenario: dict[str, list[RawRun]] = {}
+    for run in raw_runs:
+        by_scenario.setdefault(run.metadata.scenario, []).append(run)
+
+    sqrt2 = math.sqrt(2.0)
+    bound_cutoff = sqrt2 - 0.02
+
+    for runs_scen in by_scenario.values():
+        meta0 = runs_scen[0].metadata
+        scen = Scenario(
+            name=meta0.scenario,
+            GM=meta0.GM,
+            r0=meta0.r0,
+            R_central=meta0.R_central,
+        )
+        k_min = min(r.metadata.k for r in runs_scen)
+        k_max = max(r.metadata.k for r in runs_scen)
+        k_grid = {float(v) for v in np.linspace(k_min, k_max, 201)}
+        if k_min <= 1.0 <= k_max:
+            k_grid.add(1.0)
+        if k_min <= sqrt2 <= k_max:
+            k_grid.add(sqrt2)
+
+        r0_str = _fmt_float(meta0.r0)
+        gm_str = _fmt_float(meta0.GM)
+        for k_val in sorted(k_grid):
+            ic = make_initial_condition(scen, k=k_val)
+            inv_a_ana = 0.0 if not math.isfinite(ic.a) else 1.0 / ic.a
+            emit_bound = k_val <= bound_cutoff
+            ra_str = _fmt_float(ic.r_a) if emit_bound else ""
+            t_str = _fmt_float(ic.T_orbit) if emit_bound else ""
+            row = (
+                "analytic_curve",
+                "",
+                scen.name,
+                _fmt_float(k_val),
+                "",
+                "",
+                ic.orbit_class,
+                "",
+                r0_str,
+                gm_str,
+                _fmt_float(ic.e),
+                "",
+                "",
+                "",
+                _fmt_float(inv_a_ana),
+                "",
+                "",
+                "",
+                _fmt_float(ic.r_p),
+                "",
+                "",
+                "",
+                ra_str,
+                "",
+                "",
+                "",
+                t_str,
+                "",
+                "",
+                "",
+                _fmt_float(ic.eps0),
+                "",
+                "",
+                "",
+                "",
+                "",
+                "",
+                meta0.git_commit,
+            )
+            fh.write(",".join(row) + "\n")
+
+
+def analyze_e3a(*, data_dir: Path | str = Path("data")) -> E3aAnalysisResult:
+    """Analisis sapuan rasio kecepatan k (E3a) dari data mentah dan tulis F7.csv."""
+    root = Path(data_dir)
+    raw_runs = _load_experiment_runs(root, "e3a")
+    raw_runs.sort(
+        key=lambda r: (
+            r.metadata.scenario,
+            r.metadata.k,
+            _INTEGRATOR_ORDER.get(r.metadata.integrator, 99),
+            r.metadata.N,
+        )
+    )
+
+    derived_dir = root / DERIVED_SUBDIR
+    derived_dir.mkdir(parents=True, exist_ok=True)
+    out_csv = derived_dir / F7_FILENAME
+
+    summaries: list[E3aRunSummary] = []
+    with out_csv.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(",".join(F7_COLUMNS) + "\n")
+
+        for run in raw_runs:
+            meta = run.metadata
+            ic = _make_ic_from_meta(meta)
+            r_arr = np.hypot(run.x, run.y)
+            eps_arr = specific_energy(run.x, run.y, run.vx, run.vy, meta.GM)
+            _, e_osc, _ = osculating_elements_array(run.x, run.y, run.vx, run.vy, meta.GM)
+
+            e_analytic = ic.e
+            e_sim = float(np.mean(e_osc))
+            e_residual = e_sim - e_analytic
+            e_rel_err = None if e_analytic == 0.0 else e_residual / e_analytic
+
+            inv_a_analytic = 0.0 if not math.isfinite(ic.a) else 1.0 / ic.a
+            inv_a_sim = float(np.mean(-2.0 * eps_arr / meta.GM))
+            inv_a_residual = inv_a_sim - inv_a_analytic
+            inv_a_scale = (1.0 / meta.r0) if inv_a_analytic == 0.0 else abs(inv_a_analytic)
+            inv_a_rel_err = inv_a_residual / inv_a_scale
+
+            rp_analytic = ic.r_p
+            rp_sim = float(np.min(r_arr))
+            rp_residual = rp_sim - rp_analytic
+            rp_rel_err = rp_residual / rp_analytic
+
+            is_bound_uncollided = (
+                ic.r_a is not None
+                and ic.T_orbit is not None
+                and meta.termination_reason != "collision"
+            )
+            if is_bound_uncollided:
+                assert ic.r_a is not None
+                assert ic.T_orbit is not None
+                ra_ana_val = ic.r_a
+                ra_sim_val = float(np.max(r_arr))
+                ra_res_val = ra_sim_val - ra_ana_val
+                ra_rel_val = ra_res_val / ra_ana_val
+
+                t_ana_val = ic.T_orbit
+                t_sim_val, _ = measure_orbital_period(run.t, run.x, run.y)
+                t_res_val = t_sim_val - t_ana_val
+                t_rel_val = t_res_val / t_ana_val
+
+                ra_analytic: float | None = ra_ana_val
+                ra_sim: float | None = ra_sim_val
+                ra_residual: float | None = ra_res_val
+                ra_rel_err: float | None = ra_rel_val
+                t_analytic: float | None = t_ana_val
+                t_sim: float | None = t_sim_val
+                t_residual: float | None = t_res_val
+                t_rel_err: float | None = t_rel_val
+            else:
+                ra_analytic = None
+                ra_sim = None
+                ra_residual = None
+                ra_rel_err = None
+                t_analytic = None
+                t_sim = None
+                t_residual = None
+                t_rel_err = None
+
+            eps_analytic = ic.eps0
+            eps_sim = float(np.mean(eps_arr))
+            eps_residual = eps_sim - eps_analytic
+            eps_scale = (
+                (meta.GM / meta.r0)
+                if (ic.orbit_class == "parabolic" or eps_analytic == 0.0)
+                else abs(eps_analytic)
+            )
+            eps_rel_err = eps_residual / eps_scale
+
+            rel_candidates = [inv_a_rel_err, rp_rel_err, eps_rel_err]
+            if e_rel_err is not None:
+                rel_candidates.append(e_rel_err)
+            if ra_rel_err is not None:
+                rel_candidates.append(ra_rel_err)
+            if t_rel_err is not None:
+                rel_candidates.append(t_rel_err)
+
+            max_abs_rel = max(abs(val) for val in rel_candidates)
+            e_err_for_target = e_residual if e_rel_err is None else e_rel_err
+            meets_target = (abs(e_err_for_target) < E3A_RESIDUAL_TARGET) and (
+                max_abs_rel < E3A_RESIDUAL_TARGET
+            )
+            calibration_note = _e3a_calibration_note(
+                (
+                    ("e", e_err_for_target),
+                    ("1/a", inv_a_rel_err),
+                    ("r_p", rp_rel_err),
+                    ("r_a", ra_rel_err),
+                    ("T_orbit", t_rel_err),
+                    ("eps", eps_rel_err),
+                )
+            )
+
+            row = (
+                "simulation",
+                meta.run_id,
+                meta.scenario,
+                _fmt_float(meta.k),
+                meta.integrator,
+                str(meta.N),
+                ic.orbit_class,
+                meta.termination_reason,
+                _fmt_float(meta.r0),
+                _fmt_float(meta.GM),
+                _fmt_float(e_analytic),
+                _fmt_float(e_sim),
+                _fmt_float(e_residual),
+                _fmt_float(e_rel_err),
+                _fmt_float(inv_a_analytic),
+                _fmt_float(inv_a_sim),
+                _fmt_float(inv_a_residual),
+                _fmt_float(inv_a_rel_err),
+                _fmt_float(rp_analytic),
+                _fmt_float(rp_sim),
+                _fmt_float(rp_residual),
+                _fmt_float(rp_rel_err),
+                _fmt_float(ra_analytic),
+                _fmt_float(ra_sim),
+                _fmt_float(ra_residual),
+                _fmt_float(ra_rel_err),
+                _fmt_float(t_analytic),
+                _fmt_float(t_sim),
+                _fmt_float(t_residual),
+                _fmt_float(t_rel_err),
+                _fmt_float(eps_analytic),
+                _fmt_float(eps_sim),
+                _fmt_float(eps_residual),
+                _fmt_float(eps_rel_err),
+                _fmt_float(max_abs_rel),
+                _fmt_bool(meets_target),
+                calibration_note,
+                meta.git_commit,
+            )
+            fh.write(",".join(row) + "\n")
+
+            summaries.append(
+                E3aRunSummary(
+                    run_id=meta.run_id,
+                    scenario=meta.scenario,
+                    k=meta.k,
+                    integrator=meta.integrator,
+                    N=meta.N,
+                    orbit_class=ic.orbit_class,
+                    termination_reason=meta.termination_reason,
+                    e_analytic=e_analytic,
+                    e_sim=e_sim,
+                    e_residual=e_residual,
+                    e_rel_err=e_rel_err,
+                    inv_a_analytic_m_inv=inv_a_analytic,
+                    inv_a_sim_m_inv=inv_a_sim,
+                    inv_a_residual_m_inv=inv_a_residual,
+                    inv_a_rel_err=inv_a_rel_err,
+                    rp_analytic_m=rp_analytic,
+                    rp_sim_m=rp_sim,
+                    rp_residual_m=rp_residual,
+                    rp_rel_err=rp_rel_err,
+                    ra_analytic_m=ra_analytic,
+                    ra_sim_m=ra_sim,
+                    ra_residual_m=ra_residual,
+                    ra_rel_err=ra_rel_err,
+                    T_analytic_s=t_analytic,
+                    T_sim_s=t_sim,
+                    T_residual_s=t_residual,
+                    T_rel_err=t_rel_err,
+                    eps_analytic_J_kg=eps_analytic,
+                    eps_sim_J_kg=eps_sim,
+                    eps_residual_J_kg=eps_residual,
+                    eps_rel_err=eps_rel_err,
+                    max_abs_rel_residual=max_abs_rel,
+                    meets_target=meets_target,
+                    calibration_note=calibration_note,
+                )
+            )
+
+        _write_e3a_analytic_curves(fh, raw_runs)
+
+    sqrt2 = math.sqrt(2.0)
+    sub_par = [s for s in summaries if s.k < sqrt2 - 1e-12]
+    sup_par = [s for s in summaries if s.k > sqrt2 + 1e-12]
+    eps_changes_sign = (
+        bool(sub_par)
+        and bool(sup_par)
+        and all(s.eps_sim_J_kg < 0.0 for s in sub_par)
+        and all(s.eps_sim_J_kg > 0.0 for s in sup_par)
+    )
+
+    return E3aAnalysisResult(
+        experiment="e3a",
+        derived_csv=out_csv,
+        runs=tuple(summaries),
+        eps_changes_sign_at_sqrt2=eps_changes_sign,
+    )
+
+
+class _RichardsonKey(NamedTuple):
+    sub_experiment: str
+    kind: SearchKind
+    scenario: str
+    integrator: IntegratorName
+    r_max_token: str
+    N: int
+
+
+def analyze_e3b(*, data_dir: Path | str = Path("data")) -> E3bAnalysisResult:
+    """Analisis hasil pencarian kondisi awal numerik (E3b) dan tulis data turunan F8.csv."""
+    root = Path(data_dir)
+    search_results = read_search_results(search_results_path("e3b", data_dir=root))
+
+    k_found_by_key: dict[_RichardsonKey, float] = {}
+    r0_by_sub_scen: dict[tuple[str, str], float] = {}
+    for rec in search_results.records:
+        key = _RichardsonKey(
+            sub_experiment=rec.sub_experiment,
+            kind=rec.kind,
+            scenario=rec.scenario,
+            integrator=rec.integrator,
+            r_max_token=format_k_token(rec.r_max_factor),
+            N=rec.N,
+        )
+        k_found_by_key[key] = rec.k_found
+        r0_by_sub_scen[(rec.sub_experiment, rec.scenario)] = rec.r0
+
+    primary_records = [rec for rec in search_results.records if not rec.is_richardson_companion]
+    primary_records.sort(
+        key=lambda r: (
+            r.sub_experiment,
+            r.scenario,
+            _INTEGRATOR_ORDER.get(r.integrator, 99),
+            r.r_max_factor,
+            r.N,
+        )
+    )
+
+    sqrt2 = math.sqrt(2.0)
+    summaries: list[E3bSearchSummary] = []
+
+    derived_dir = root / DERIVED_SUBDIR
+    derived_dir.mkdir(parents=True, exist_ok=True)
+    out_csv = derived_dir / F8_FILENAME
+
+    with out_csv.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(",".join(F8_COLUMNS) + "\n")
+
+        for rec in primary_records:
+            k_true = 1.0 if rec.kind == "circular" else sqrt2
+            k_analytic = 1.0 if rec.kind == "circular" else escape_k_threshold(rec.r_max_factor)
+            criteria_bias = k_analytic - k_true
+            abs_criteria_bias = abs(criteria_bias)
+            numerical_error = rec.k_found - k_analytic
+            abs_numerical_error = abs(numerical_error)
+            total_error = rec.k_found - k_true
+            abs_total_error = abs(total_error)
+
+            rmax_tok = format_k_token(rec.r_max_factor)
+            u_richardson: float | None = None
+            richardson_pair_n: int | None = None
+            double_key = _RichardsonKey(
+                rec.sub_experiment, rec.kind, rec.scenario, rec.integrator, rmax_tok, 2 * rec.N
+            )
+            half_key = _RichardsonKey(
+                rec.sub_experiment, rec.kind, rec.scenario, rec.integrator, rmax_tok, rec.N // 2
+            )
+            if double_key in k_found_by_key:
+                richardson_pair_n = 2 * rec.N
+                u_richardson = abs(rec.k_found - k_found_by_key[double_key])
+            elif rec.N % 2 == 0 and half_key in k_found_by_key:
+                richardson_pair_n = rec.N // 2
+                u_richardson = abs(k_found_by_key[half_key] - rec.k_found)
+
+            row = (
+                "search",
+                rec.sub_experiment,
+                rec.kind,
+                rec.scenario,
+                rec.integrator,
+                str(rec.N),
+                _fmt_float(rec.r_max_factor),
+                _fmt_float(rec.r_max),
+                _fmt_float(rec.tol),
+                _fmt_float(k_true),
+                _fmt_float(k_analytic),
+                _fmt_float(rec.k_found),
+                _fmt_float(criteria_bias),
+                _fmt_float(abs_criteria_bias),
+                _fmt_float(numerical_error),
+                _fmt_float(abs_numerical_error),
+                _fmt_float(total_error),
+                _fmt_float(abs_total_error),
+                _fmt_float(u_richardson),
+                "" if richardson_pair_n is None else str(richardson_pair_n),
+                _fmt_float(rec.bracket_width),
+                _fmt_float(rec.objective_value),
+                rec.k_found_termination,
+                str(rec.n_iterations),
+                str(rec.n_evaluations),
+                rec.run_id,
+                search_results.git_commit,
+            )
+            fh.write(",".join(row) + "\n")
+
+            summaries.append(
+                E3bSearchSummary(
+                    sub_experiment=rec.sub_experiment,
+                    kind=rec.kind,
+                    scenario=rec.scenario,
+                    integrator=rec.integrator,
+                    N=rec.N,
+                    r_max_factor=rec.r_max_factor,
+                    r_max_m=rec.r_max,
+                    tol=rec.tol,
+                    k_true=k_true,
+                    k_analytic=k_analytic,
+                    k_num=rec.k_found,
+                    criteria_bias=criteria_bias,
+                    abs_criteria_bias=abs_criteria_bias,
+                    numerical_error=numerical_error,
+                    abs_numerical_error=abs_numerical_error,
+                    total_error=total_error,
+                    abs_total_error=abs_total_error,
+                    u_richardson=u_richardson,
+                    richardson_pair_N=richardson_pair_n,
+                    bracket_width=rec.bracket_width,
+                    objective_value=rec.objective_value,
+                    k_found_termination=rec.k_found_termination,
+                    n_iterations=rec.n_iterations,
+                    n_evaluations=rec.n_evaluations,
+                    run_id=rec.run_id,
+                )
+            )
+
+        # Kurva analitik k*_ana(r_maks) untuk sub-eksperimen yang menyapu variasi r_maks (E3b-3)
+        by_sub_scen: dict[tuple[str, str], list[E3bSearchSummary]] = {}
+        for item in summaries:
+            if item.kind == "escape_threshold":
+                by_sub_scen.setdefault((item.sub_experiment, item.scenario), []).append(item)
+
+        for (sub_exp, scen_name), items in by_sub_scen.items():
+            distinct_rmfs = sorted({s.r_max_factor for s in items})
+            if len(distinct_rmfs) <= 1:
+                continue
+            r0_val = r0_by_sub_scen[(sub_exp, scen_name)]
+            rmf_grid = sorted(
+                {float(v) for v in np.geomspace(distinct_rmfs[0], distinct_rmfs[-1], 100)}
+                | set(distinct_rmfs)
+            )
+            for rmf in rmf_grid:
+                k_ana = escape_k_threshold(rmf)
+                bias = k_ana - sqrt2
+                curve_row = (
+                    "analytic_curve",
+                    sub_exp,
+                    "escape_threshold",
+                    scen_name,
+                    "",
+                    "",
+                    _fmt_float(rmf),
+                    _fmt_float(rmf * r0_val),
+                    "",
+                    _fmt_float(sqrt2),
+                    _fmt_float(k_ana),
+                    "",
+                    _fmt_float(bias),
+                    _fmt_float(abs(bias)),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    search_results.git_commit,
+                )
+                fh.write(",".join(curve_row) + "\n")
+
+    return E3bAnalysisResult(
+        experiment="e3b",
+        derived_csv=out_csv,
+        summaries=tuple(summaries),
+    )
+
+
 def _run_e1a(data_dir: Path) -> AnalysisResult:
     return analyze_e1a(data_dir=data_dir)
 
@@ -1842,6 +2531,14 @@ def _run_e2c(data_dir: Path) -> AnalysisResult:
 
 def _run_e2d(data_dir: Path) -> AnalysisResult:
     return analyze_e2d(data_dir=data_dir)
+
+
+def _run_e3a(data_dir: Path) -> AnalysisResult:
+    return analyze_e3a(data_dir=data_dir)
+
+
+def _run_e3b(data_dir: Path) -> AnalysisResult:
+    return analyze_e3b(data_dir=data_dir)
 
 
 def _has_e2b_inputs(root: Path) -> bool:
@@ -1868,6 +2565,8 @@ _ANALYZERS: Mapping[str, Callable[[Path], AnalysisResult]] = MappingProxyType(
         "e2b": _run_e2b,
         "e2c": _run_e2c,
         "e2d": _run_e2d,
+        "e3a": _run_e3a,
+        "e3b": _run_e3b,
     }
 )
 
@@ -1889,11 +2588,12 @@ def analyze_experiment(
     if key == "all":
         results: list[AnalysisResult] = []
         for exp_id, analyzer in _ANALYZERS.items():
-            has_data = (
-                _has_e2b_inputs(root)
-                if exp_id == "e2b"
-                else bool(list_runs(data_dir=root, experiment=exp_id))
-            )
+            if exp_id == "e2b":
+                has_data = _has_e2b_inputs(root)
+            elif exp_id == "e3b":
+                has_data = search_results_path("e3b", data_dir=root).is_file()
+            else:
+                has_data = bool(list_runs(data_dir=root, experiment=exp_id))
             if has_data:
                 results.append(analyzer(root))
         if not results:
@@ -1912,6 +2612,7 @@ __all__ = [
     "CIRCULAR_TOL",
     "E2B_CONIC_TARGET",
     "E2B_OSCULATING_TARGET",
+    "E3A_RESIDUAL_TARGET",
     "F1_COLUMNS",
     "F1_FILENAME",
     "F2_COLUMNS",
@@ -1924,6 +2625,10 @@ __all__ = [
     "F5_FILENAME",
     "F6_COLUMNS",
     "F6_FILENAME",
+    "F7_COLUMNS",
+    "F7_FILENAME",
+    "F8_COLUMNS",
+    "F8_FILENAME",
     "F10_COLUMNS",
     "F10_FILENAME",
     "KEPLER2_SECTOR_COUNT",
@@ -1944,12 +2649,18 @@ __all__ = [
     "E2dAnalysisResult",
     "E2dOrbitPoint",
     "E2dScenarioSummary",
+    "E3aAnalysisResult",
+    "E3aRunSummary",
+    "E3bAnalysisResult",
+    "E3bSearchSummary",
     "analyze_e1a",
     "analyze_e1b",
     "analyze_e2a",
     "analyze_e2b",
     "analyze_e2c",
     "analyze_e2d",
+    "analyze_e3a",
+    "analyze_e3b",
     "analyze_experiment",
     "classify_trajectory_numeric",
     "closure_error_at_orbit",

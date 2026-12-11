@@ -18,6 +18,8 @@ from orbitsim.analysis import (
     F4_COLUMNS,
     F5_COLUMNS,
     F6_COLUMNS,
+    F7_COLUMNS,
+    F8_COLUMNS,
     F10_COLUMNS,
     SUPPORTED_EXPERIMENTS,
     E1aAnalysisResult,
@@ -26,12 +28,16 @@ from orbitsim.analysis import (
     E2bAnalysisResult,
     E2cAnalysisResult,
     E2dAnalysisResult,
+    E3aAnalysisResult,
+    E3bAnalysisResult,
     analyze_e1a,
     analyze_e1b,
     analyze_e2a,
     analyze_e2b,
     analyze_e2c,
     analyze_e2d,
+    analyze_e3a,
+    analyze_e3b,
     analyze_experiment,
     find_positive_x_upward_crossings,
     fixed_slope_intercept_with_stderr,
@@ -41,8 +47,8 @@ from orbitsim.analysis import (
 )
 from orbitsim.constants import SUN_EARTH
 from orbitsim.experiment import run_experiment
-from orbitsim.initial_conditions import make_initial_condition
-from orbitsim.io import TRAJECTORY_FILENAME
+from orbitsim.initial_conditions import escape_k_threshold, make_initial_condition
+from orbitsim.io import TRAJECTORY_FILENAME, search_results_path
 
 EXPERIMENTS_DIR = Path(__file__).resolve().parents[1] / "experiments"
 
@@ -91,6 +97,10 @@ def test_analyze_reads_only_from_raw_runs_directory(tmp_path: Path) -> None:
         analyze_e2c(data_dir=tmp_path)
     with pytest.raises(FileNotFoundError):
         analyze_e2d(data_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        analyze_e3a(data_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        analyze_e3b(data_dir=tmp_path)
     with pytest.raises(FileNotFoundError):
         analyze_experiment("all", data_dir=tmp_path)
 
@@ -705,8 +715,196 @@ r_max_factor: 50
         analyze_e2d(data_dir=mixed_dir)
 
 
+def test_e3a_pipeline_produces_f7_and_satisfies_criteria(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "e3a_mini.yaml"
+    cfg_path.write_text(
+        """\
+id: e3a
+description: E3a resolusi CI untuk verifikasi Seam 2
+integrator: verlet
+N: 400
+r_max_factor: 20
+runs:
+  - scenario: sun_earth
+    k: [0.5, 0.7, 0.9, 1.0, 1.1, 1.2, 1.3]
+    t_end: {orbits: 2}
+  - scenario: sun_earth
+    k: [sqrt2, 1.5, 1.8]
+    t_end: {ref_periods: 15}
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    run_experiment(cfg_path, data_dir=data_dir)
+    res = analyze_e3a(data_dir=data_dir)
+
+    assert isinstance(res, E3aAnalysisResult)
+    assert res.experiment == "e3a"
+    assert res.derived_csv == data_dir / "derived" / "F7.csv"
+    assert res.derived_files == (res.derived_csv,)
+    assert res.derived_csv.is_file()
+    assert len(res.runs) == 10
+    assert res.eps_changes_sign_at_sqrt2 is True
+
+    with res.derived_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert tuple(rows[0]) == F7_COLUMNS
+
+    sim_rows = [r for r in rows[1:] if r[0] == "simulation"]
+    curve_rows = [r for r in rows[1:] if r[0] == "analytic_curve"]
+    assert len(sim_rows) == 10
+    assert len(curve_rows) > 50
+
+    expected_ks = [0.5, 0.7, 0.9, 1.0, 1.1, 1.2, 1.3, math.sqrt(2.0), 1.5, 1.8]
+    assert [r.k for r in res.runs] == pytest.approx(expected_ks, rel=1e-12)
+
+    for summary in res.runs:
+        if summary.k < math.sqrt(2.0) - 1e-12:
+            assert summary.eps_sim_J_kg < 0.0
+            assert summary.ra_analytic_m is not None
+            assert summary.ra_sim_m is not None
+            assert summary.T_analytic_s is not None
+            assert summary.T_sim_s is not None
+        elif summary.k > math.sqrt(2.0) + 1e-12:
+            assert summary.eps_sim_J_kg > 0.0
+            assert summary.ra_analytic_m is None
+            assert summary.ra_sim_m is None
+            assert summary.T_analytic_s is None
+            assert summary.T_sim_s is None
+        else:
+            assert summary.orbit_class == "parabolic"
+            assert summary.inv_a_analytic_m_inv == 0.0
+            assert summary.eps_analytic_J_kg == 0.0
+            assert abs(summary.eps_rel_err) < 1e-3
+            assert abs(summary.inv_a_rel_err) < 1e-3
+            assert summary.ra_analytic_m is None
+            assert summary.T_analytic_s is None
+
+    by_k = {round(r.k, 4): r for r in res.runs}
+    circ = by_k[1.0]
+    assert circ.e_analytic == 0.0
+    assert circ.e_rel_err is None
+    assert abs(circ.e_residual) < 1e-3
+    assert circ.meets_target is True
+
+    for moderate_k in (0.9, 1.0, 1.1, 1.2, 1.3):
+        assert by_k[moderate_k].meets_target is True
+
+    # Pastikan analyze_e3a benar-benar membaca data mentah di disk
+    target_run = by_k[1.2].run_id
+    csv_path = data_dir / "runs" / target_run / TRAJECTORY_FILENAME
+    lines = csv_path.read_text(encoding="utf-8").splitlines()
+    last_parts = lines[-1].split(",")
+    last_parts[4] = f"{float(last_parts[4]) * 1.1:.17g}"
+    lines[-1] = ",".join(last_parts)
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    re_analyzed = analyze_e3a(data_dir=data_dir)
+    re_by_k = {round(r.k, 4): r for r in re_analyzed.runs}
+    assert re_by_k[1.2].eps_sim_J_kg != by_k[1.2].eps_sim_J_kg
+
+
+def test_e3b_pipeline_produces_f8_and_separates_bias_from_numerical_error(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "e3b_mini.yaml"
+    cfg_path.write_text(
+        """\
+id: e3b
+description: E3b resolusi CI untuk verifikasi Seam 2
+scenario: sun_earth
+integrator: verlet
+searches:
+  - id: e3b_1
+    kind: circular
+    N: [100, 200, 400]
+    k_bracket: [0.9, 1.1]
+    tol: 1.0e-7
+    t_end: {ref_periods: 2}
+    r_max_factor: 50
+  - id: e3b_2
+    kind: escape_threshold
+    N: [80, 160, 320]
+    r_max_factor: 15
+    k_bracket: [1.3, 1.5]
+    tol: 1.0e-5
+    t_end_factor: 1.2
+  - id: e3b_3
+    kind: escape_threshold
+    N: 120
+    richardson_N: 60
+    r_max_factor: [5, 10, 20]
+    k_bracket: [1.2, 1.5]
+    tol: 1.0e-5
+    t_end_factor: 1.2
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    run_experiment(cfg_path, data_dir=data_dir)
+    res = analyze_e3b(data_dir=data_dir)
+
+    assert isinstance(res, E3bAnalysisResult)
+    assert res.experiment == "e3b"
+    assert res.derived_csv == data_dir / "derived" / "F8.csv"
+    assert res.derived_files == (res.derived_csv,)
+    assert res.derived_csv.is_file()
+    assert len(res.summaries) == 9
+
+    with res.derived_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert tuple(rows[0]) == F8_COLUMNS
+    search_rows = [r for r in rows[1:] if r[0] == "search"]
+    curve_rows = [r for r in rows[1:] if r[0] == "analytic_curve"]
+    assert len(search_rows) == 9
+    assert len(curve_rows) >= 50
+
+    by_sub = res.by_sub_experiment()
+    assert set(by_sub.keys()) == {"e3b_1", "e3b_2", "e3b_3"}
+
+    e3b_1 = by_sub["e3b_1"]
+    assert [s.N for s in e3b_1] == [100, 200, 400]
+    assert e3b_1[0].abs_numerical_error > e3b_1[1].abs_numerical_error > e3b_1[2].abs_numerical_error
+    assert e3b_1[-1].abs_numerical_error < 1e-4
+    assert all(s.u_richardson is not None and s.u_richardson > 0.0 for s in e3b_1)
+
+    e3b_2 = by_sub["e3b_2"]
+    assert [s.N for s in e3b_2] == [80, 160, 320]
+    expected_k15 = escape_k_threshold(15.0)
+    for s in e3b_2:
+        assert s.k_analytic == pytest.approx(expected_k15, rel=1e-15)
+        assert s.k_true == pytest.approx(math.sqrt(2.0), rel=1e-15)
+        assert s.criteria_bias < 0.0
+        assert s.criteria_bias + s.numerical_error == pytest.approx(s.total_error, abs=1e-14)
+        assert s.u_richardson is not None and s.u_richardson > 0.0
+    assert e3b_2[0].abs_numerical_error > e3b_2[1].abs_numerical_error > e3b_2[2].abs_numerical_error
+    assert e3b_2[-1].abs_numerical_error < 1e-4
+
+    e3b_3 = by_sub["e3b_3"]
+    assert [s.r_max_factor for s in e3b_3] == [5.0, 10.0, 20.0]
+    assert e3b_3[0].k_num < e3b_3[1].k_num < e3b_3[2].k_num < math.sqrt(2.0)
+    assert e3b_3[0].abs_criteria_bias > e3b_3[1].abs_criteria_bias > e3b_3[2].abs_criteria_bias
+    for s in e3b_3:
+        assert s.abs_numerical_error < s.abs_criteria_bias
+        assert s.richardson_pair_N == 60
+        assert s.u_richardson is not None and s.u_richardson > 0.0
+
+    # Pastikan analyze_e3b membaca berkas JSON pencarian di disk saja
+    results_file = search_results_path("e3b", data_dir=data_dir)
+    raw_text = results_file.read_text(encoding="utf-8")
+    tampered_text = raw_text.replace(
+        f'"k_found": {e3b_1[0].k_num}', f'"k_found": {e3b_1[0].k_num + 0.01}'
+    )
+    assert tampered_text != raw_text
+    results_file.write_text(tampered_text, encoding="utf-8")
+    re_res = analyze_e3b(data_dir=data_dir)
+    assert re_res.by_sub_experiment()["e3b_1"][0].k_num == pytest.approx(
+        e3b_1[0].k_num + 0.01, rel=1e-12
+    )
+
+
 def test_supported_experiments_and_analyze_all_includes_e2_and_e2b_fallback(tmp_path: Path) -> None:
-    assert SUPPORTED_EXPERIMENTS == ("e1a", "e1b", "e2a", "e2b", "e2c", "e2d")
+    assert SUPPORTED_EXPERIMENTS == ("e1a", "e1b", "e2a", "e2b", "e2c", "e2d", "e3a", "e3b")
 
     configs = {
         "e1a": """\
@@ -750,6 +948,41 @@ N: [20, 40]
 t_end: {orbits: 2}
 r_max_factor: 50
 """,
+        "e3a": """\
+id: e3a
+description: Mini E3a untuk analyze all
+integrator: verlet
+N: 20
+r_max_factor: 15
+runs:
+  - scenario: sun_earth
+    k: [0.9, 1.0]
+    t_end: {orbits: 2}
+  - scenario: sun_earth
+    k: 1.5
+    t_end: {ref_periods: 10}
+""",
+        "e3b": """\
+id: e3b
+description: Mini E3b untuk analyze all
+scenario: sun_earth
+integrator: verlet
+searches:
+  - id: e3b_1
+    kind: circular
+    N: [40, 80]
+    k_bracket: [0.9, 1.1]
+    tol: 1.0e-4
+    t_end: {ref_periods: 2}
+    r_max_factor: 50
+  - id: e3b_2
+    kind: escape_threshold
+    N: 40
+    r_max_factor: 10
+    k_bracket: [1.2, 1.5]
+    tol: 1.0e-4
+    t_end_factor: 1.2
+""",
     }
     data_dir = tmp_path / "data"
     for name, content in configs.items():
@@ -758,12 +991,30 @@ r_max_factor: 50
         run_experiment(cfg, data_dir=data_dir)
 
     results = analyze_experiment("all", data_dir=data_dir)
-    assert [r.experiment for r in results] == ["e1a", "e2a", "e2b", "e2c", "e2d"]
+    assert [r.experiment for r in results] == [
+        "e1a",
+        "e2a",
+        "e2b",
+        "e2c",
+        "e2d",
+        "e3a",
+        "e3b",
+    ]
 
     derived_names = {p.name for res in results for p in res.derived_files}
-    assert derived_names == {"F1.csv", "F3.csv", "F4.csv", "F5.csv", "F6.csv", "F10.csv"}
+    assert derived_names == {
+        "F1.csv",
+        "F3.csv",
+        "F4.csv",
+        "F5.csv",
+        "F6.csv",
+        "F7.csv",
+        "F8.csv",
+        "F10.csv",
+    }
     for fname in derived_names:
         assert (data_dir / "derived" / fname).is_file()
+
 
 
 
