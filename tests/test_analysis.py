@@ -14,15 +14,34 @@ import orbitsim.analysis as analysis_mod
 from orbitsim.analysis import (
     F1_COLUMNS,
     F2_COLUMNS,
+    F3_COLUMNS,
+    F4_COLUMNS,
+    F5_COLUMNS,
+    F6_COLUMNS,
+    F10_COLUMNS,
+    SUPPORTED_EXPERIMENTS,
     E1aAnalysisResult,
     E1bAnalysisResult,
+    E2aAnalysisResult,
+    E2bAnalysisResult,
+    E2cAnalysisResult,
+    E2dAnalysisResult,
     analyze_e1a,
     analyze_e1b,
+    analyze_e2a,
+    analyze_e2b,
+    analyze_e2c,
+    analyze_e2d,
     analyze_experiment,
+    find_positive_x_upward_crossings,
+    fixed_slope_intercept_with_stderr,
+    linear_regression_with_stderr,
+    measure_orbital_period,
     relative_energy_error,
 )
 from orbitsim.constants import SUN_EARTH
 from orbitsim.experiment import run_experiment
+from orbitsim.initial_conditions import make_initial_condition
 from orbitsim.io import TRAJECTORY_FILENAME
 
 EXPERIMENTS_DIR = Path(__file__).resolve().parents[1] / "experiments"
@@ -64,6 +83,14 @@ def test_analyze_reads_only_from_raw_runs_directory(tmp_path: Path) -> None:
         analyze_e1a(data_dir=tmp_path)
     with pytest.raises(FileNotFoundError):
         analyze_e1b(data_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        analyze_e2a(data_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        analyze_e2b(data_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        analyze_e2c(data_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        analyze_e2d(data_dir=tmp_path)
     with pytest.raises(FileNotFoundError):
         analyze_experiment("all", data_dir=tmp_path)
 
@@ -216,3 +243,484 @@ def test_analyze_reflects_modified_raw_csv_and_supports_all_target(tmp_path: Pat
 
     with pytest.raises(ValueError, match="tidak dikenal"):
         analyze_experiment("e99", data_dir=data_dir)
+
+
+def test_e2a_pipeline_produces_f3_f10_and_satisfies_criteria(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "e2a_mini.yaml"
+    cfg_path.write_text(
+        """\
+id: e2a
+description: E2a resolusi CI untuk verifikasi Seam 2
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 60
+t_end: {orbits: 40}
+r_max_factor: 50
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    run_experiment(cfg_path, data_dir=data_dir)
+    res = analyze_e2a(data_dir=data_dir)
+
+    assert isinstance(res, E2aAnalysisResult)
+    assert res.experiment == "e2a"
+    assert res.derived_csv == data_dir / "derived" / "F3.csv"
+    assert res.position_error_csv == data_dir / "derived" / "F10.csv"
+    assert res.derived_files == (res.derived_csv, res.position_error_csv)
+    assert res.derived_csv.is_file()
+    assert res.position_error_csv.is_file()
+    assert len(res.runs) == 4
+
+    with res.derived_csv.open("r", encoding="utf-8", newline="") as fh:
+        f3_rows = list(csv.reader(fh))
+    assert tuple(f3_rows[0]) == F3_COLUMNS
+    assert len(f3_rows) > 100
+
+    with res.position_error_csv.open("r", encoding="utf-8", newline="") as fh:
+        f10_rows = list(csv.reader(fh))
+    assert tuple(f10_rows[0]) == F10_COLUMNS
+    assert len(f10_rows) == len(f3_rows)
+
+    by_int = res.by_integrator()
+    assert set(by_int.keys()) == {"euler", "euler_cromer", "verlet", "rk4"}
+
+    for sym_name in ("verlet", "euler_cromer"):
+        assert by_int[sym_name].max_abs_rel_h_err < 1e-12
+
+    verlet = by_int["verlet"]
+    assert verlet.first_10_orbits_max_abs_rel_eps_err is not None
+    assert verlet.last_10_orbits_max_abs_rel_eps_err is not None
+    assert verlet.last_10_orbits_max_abs_rel_eps_err <= 2.0 * verlet.first_10_orbits_max_abs_rel_eps_err
+
+    rk4 = by_int["rk4"]
+    assert rk4.abs_rel_eps_drift_slope_per_orbit is not None
+    assert rk4.abs_rel_eps_drift_slope_per_s is not None
+    assert rk4.abs_rel_eps_drift_slope_per_orbit > 0.0
+    assert rk4.abs_rel_eps_drift_slope_per_s > 0.0
+
+    euler = by_int["euler"]
+    assert euler.termination_reason == "escaped"
+    assert euler.escaped_at_s == pytest.approx(euler.t_stop_s)
+    assert euler.escaped_at_orbits is not None
+    assert "lepas pada t =" in euler.annotation
+
+    euler_f3_annotations = {row[10] for row in f3_rows[1:] if row[3] == "euler"}
+    euler_f10_annotations = {row[11] for row in f10_rows[1:] if row[3] == "euler"}
+    assert any("lepas pada t =" in ann for ann in euler_f3_annotations)
+    assert any("lepas pada t =" in ann for ann in euler_f10_annotations)
+
+    assert rk4.max_pos_err_over_a < verlet.max_pos_err_over_a < euler.max_pos_err_over_a
+
+
+def test_e2b_pipeline_from_e2b_runs_and_calibration_diagnostics(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "e2b_mini.yaml"
+    cfg_path.write_text(
+        """\
+id: e2b
+description: E2b resolusi CI untuk verifikasi Seam 2 dan diagnostik kalibrasi
+integrator: verlet
+N: 2000
+r_max_factor: 50
+runs:
+  - scenario: sun_earth
+    k: [0.5, 0.7, 1.0, 1.2]
+    t_end: {orbits: 1}
+  - scenario: earth_leo
+    k: 1.0
+    t_end: {orbits: 1}
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    run_experiment(cfg_path, data_dir=data_dir)
+    res = analyze_e2b(data_dir=data_dir)
+
+    assert isinstance(res, E2bAnalysisResult)
+    assert res.experiment == "e2b"
+    assert res.derived_csv == data_dir / "derived" / "F4.csv"
+    assert res.derived_files == (res.derived_csv,)
+    assert res.derived_csv.is_file()
+    assert len(res.runs) == 5
+
+    with res.derived_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert tuple(rows[0]) == F4_COLUMNS
+    assert len(rows) > 500
+
+    by_key = {(r.scenario, round(r.k, 3)): r for r in res.runs}
+
+    for key in (("sun_earth", 0.7), ("sun_earth", 1.0), ("sun_earth", 1.2), ("earth_leo", 1.0)):
+        summary = by_key[key]
+        assert summary.max_abs_conic_residual_over_p < 1e-3
+        assert summary.meets_target_conic is True
+        assert summary.meets_target_osculating is True
+        assert summary.rel_mean_a_osc_err < 1e-3
+
+    for circ_key in (("sun_earth", 1.0), ("earth_leo", 1.0)):
+        circ = by_key[circ_key]
+        assert circ.rel_mean_e_osc_err is None
+        assert circ.abs_mean_e_osc_err < 1e-3
+        assert circ.apsidal_precession_rad is None
+
+    k05 = by_key[("sun_earth", 0.5)]
+    assert k05.meets_target_osculating is True
+    assert k05.rel_mean_e_osc_err is not None and k05.rel_mean_e_osc_err < 1e-3
+    assert k05.rel_mean_a_osc_err < 1e-3
+    assert k05.max_abs_conic_residual_over_p > 1e-3
+    assert k05.meets_target_conic is False
+    assert k05.max_abs_conic_residual_osc_omega_over_p < 1e-3
+    assert k05.apsidal_precession_rad is not None
+    assert math.isfinite(k05.apsidal_precession_rad)
+    assert k05.apsidal_precession_rad < 0.0
+    assert k05.calibration_note.strip() != ""
+
+
+def test_e2b_fallback_reads_bound_noncollision_runs_from_e1a_and_e3a(tmp_path: Path) -> None:
+    cfg_e1a = tmp_path / "e1a_src.yaml"
+    cfg_e1a.write_text(
+        """\
+id: e1a
+description: Sumber E1a untuk fallback E2b
+integrator: verlet
+N: 200
+r_max_factor: 20
+runs:
+  - scenario: sun_earth
+    k: [0.7, 1.0]
+    t_end: {orbits: 1}
+  - scenario: sun_earth
+    k: sqrt2
+    t_end: {ref_periods: 5}
+  - scenario: earth_leo
+    k: 0.95
+    t_end: {orbits: 1}
+""",
+        encoding="utf-8",
+    )
+    cfg_e3a = tmp_path / "e3a_src.yaml"
+    cfg_e3a.write_text(
+        """\
+id: e3a
+description: Sumber E3a untuk fallback E2b
+integrator: verlet
+N: 200
+r_max_factor: 20
+runs:
+  - scenario: sun_earth
+    k: [0.7, 0.9]
+    t_end: {orbits: 1}
+  - scenario: sun_earth
+    k: 1.5
+    t_end: {ref_periods: 5}
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    run_experiment(cfg_e1a, data_dir=data_dir)
+    run_experiment(cfg_e3a, data_dir=data_dir)
+
+    res = analyze_e2b(data_dir=data_dir)
+    assert len(res.runs) == 3
+
+    by_k = {round(r.k, 3): r for r in res.runs}
+    assert set(by_k.keys()) == {0.7, 0.9, 1.0}
+    assert by_k[0.7].source_experiment == "e1a"
+    assert by_k[0.9].source_experiment == "e3a"
+    assert by_k[1.0].source_experiment == "e1a"
+
+
+def test_e2c_rejects_non_unit_output_stride(tmp_path: Path) -> None:
+    cfg_bad = tmp_path / "e2c_bad_stride.yaml"
+    cfg_bad.write_text(
+        """\
+id: e2c
+description: E2c stride tidak sah
+scenario: sun_earth
+k: 1.2
+integrator: verlet
+N: 100
+t_end: {orbits: 1}
+r_max_factor: 50
+output_stride: 2
+""",
+        encoding="utf-8",
+    )
+    bad_dir = tmp_path / "bad_stride"
+    run_experiment(cfg_bad, data_dir=bad_dir)
+    with pytest.raises(ValueError, match="stride"):
+        analyze_e2c(data_dir=bad_dir)
+
+    cfg_good = tmp_path / "e2c_tamper.yaml"
+    cfg_good.write_text(
+        """\
+id: e2c
+description: E2c untuk uji baris hilang
+scenario: sun_earth
+k: 1.2
+integrator: verlet
+N: 50
+t_end: {orbits: 1}
+r_max_factor: 50
+output_stride: 1
+""",
+        encoding="utf-8",
+    )
+    tamper_dir = tmp_path / "tamper"
+    metas = run_experiment(cfg_good, data_dir=tamper_dir)
+    csv_path = tamper_dir / "runs" / metas[0].run_id / TRAJECTORY_FILENAME
+    lines = csv_path.read_text(encoding="utf-8").splitlines()
+    lines.pop(2)
+    csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        analyze_e2c(data_dir=tamper_dir)
+
+
+def test_e2c_pipeline_produces_f5_and_12_sectors(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "e2c_mini.yaml"
+    cfg_path.write_text(
+        """\
+id: e2c
+description: E2c resolusi CI untuk verifikasi Seam 2
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 200
+t_end: {orbits: 1}
+r_max_factor: 50
+output_stride: 1
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    run_experiment(cfg_path, data_dir=data_dir)
+    res = analyze_e2c(data_dir=data_dir)
+
+    assert isinstance(res, E2cAnalysisResult)
+    assert res.experiment == "e2c"
+    assert res.derived_csv == data_dir / "derived" / "F5.csv"
+    assert res.derived_files == (res.derived_csv,)
+    assert res.derived_csv.is_file()
+    assert len(res.runs) == 4
+    assert len(res.sectors) == 12
+
+    with res.derived_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert tuple(rows[0]) == F5_COLUMNS
+
+    step_rows = [r for r in rows[1:] if r[0] == "step"]
+    sector_rows = [r for r in rows[1:] if r[0] == "sector"]
+    assert len(step_rows) > 400
+    assert {r[4] for r in step_rows} == {"euler", "euler_cromer", "verlet", "rk4"}
+    assert len(sector_rows) == 12
+
+    by_int = res.by_integrator()
+    assert set(by_int.keys()) == {"euler", "euler_cromer", "verlet", "rk4"}
+    for sym in ("verlet", "euler_cromer"):
+        assert by_int[sym].max_abs_rel_dA_dt_err < 1e-12
+
+    assert 1e-12 < by_int["rk4"].max_abs_rel_dA_dt_err < by_int["euler"].max_abs_rel_dA_dt_err
+    assert by_int["euler"].max_abs_rel_dA_dt_err > 1e-3
+
+    assert [s.sector_id for s in res.sectors] == list(range(1, 13))
+    for sector in res.sectors:
+        assert abs(sector.sector_area_rel_err) < 1e-12
+
+    ic = make_initial_condition(SUN_EARTH, k=1.2)
+    assert ic.T_orbit is not None
+    expected_total_area = 0.5 * ic.h0 * ic.T_orbit
+    total_area = sum(s.sector_area_m2 for s in res.sectors)
+    assert abs(total_area - expected_total_area) / expected_total_area < 1e-12
+
+
+def test_find_positive_x_upward_crossings_and_measure_orbital_period() -> None:
+    T_true = 13.7
+    t = np.linspace(0.0, 50.0, 1001, dtype=np.float64)
+
+    for phi in (0.0, 0.4):
+        angles = 2.0 * math.pi * t / T_true + phi
+        x = np.cos(angles)
+        y = np.sin(angles)
+        crossings = find_positive_x_upward_crossings(t, x, y)
+        period, n_cross = measure_orbital_period(t, x, y)
+        assert n_cross == crossings.size
+        assert n_cross >= 3
+        assert abs(period - T_true) < 1e-3
+
+    # Tepat menyentuh nol saat melintas ke atas (tanpa duplikasi) dan sentuhan tangensial diabaikan
+    t_exact = np.array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+    x_exact = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    y_exact = np.array([-1.0, 0.0, 1.0, -1.0, 0.0, 1.0], dtype=np.float64)
+    c_exact = find_positive_x_upward_crossings(t_exact, x_exact, y_exact)
+    assert np.allclose(c_exact, [1.0, 4.0], atol=1e-14)
+    p_exact, n_exact = measure_orbital_period(t_exact, x_exact, y_exact)
+    assert n_exact == 2
+    assert p_exact == pytest.approx(3.0, abs=1e-14)
+
+    t_tang = np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64)
+    x_tang = np.array([1.0, 1.0, 1.0, 1.0], dtype=np.float64)
+    y_tang = np.array([-1.0, 0.0, -1.0, 0.5], dtype=np.float64)
+    c_tang = find_positive_x_upward_crossings(t_tang, x_tang, y_tang)
+    assert c_tang.size == 1
+    assert c_tang[0] == pytest.approx(2.0 + 1.0 / 1.5, rel=1e-14)
+    with pytest.raises(ValueError):
+        measure_orbital_period(t_tang, x_tang, y_tang)
+
+
+def test_linear_regression_and_fixed_slope_stderr_helpers() -> None:
+    x = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+    y = np.array([2.5, 4.1, 5.4, 7.0, 8.6], dtype=np.float64)
+    slope, sigma_s, intercept, sigma_b = linear_regression_with_stderr(x, y)
+    assert slope == pytest.approx(1.51, abs=1e-12)
+    assert sigma_s > 0.0
+    assert intercept == pytest.approx(0.99, abs=1e-12)
+    assert sigma_b > 0.0
+
+    b_fix, sigma_b_fix = fixed_slope_intercept_with_stderr(x, y, slope=1.5)
+    assert b_fix == pytest.approx(1.02, abs=1e-12)
+    assert sigma_b_fix > 0.0
+
+    with pytest.raises(ValueError):
+        linear_regression_with_stderr(x[:2], y[:2])
+    with pytest.raises(ValueError):
+        fixed_slope_intercept_with_stderr(x[:1], y[:1], slope=1.5)
+
+
+def test_e2d_pipeline_produces_f6_and_satisfies_kepler3_criteria(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "e2d_mini.yaml"
+    cfg_path.write_text(
+        """\
+id: e2d
+description: E2d resolusi CI untuk verifikasi Seam 2
+integrator: verlet
+N: [500, 1000]
+t_end: {orbits: 3}
+r_max_factor: 50
+runs:
+  - scenario: sun_earth
+    k: [0.7, 0.9, 1.0, 1.1, 1.2, 1.3]
+  - scenario: earth_leo
+    k: [1.0, 1.1, 1.2, 1.3]
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    run_experiment(cfg_path, data_dir=data_dir)
+    res = analyze_e2d(data_dir=data_dir)
+
+    assert isinstance(res, E2dAnalysisResult)
+    assert res.experiment == "e2d"
+    assert res.derived_csv == data_dir / "derived" / "F6.csv"
+    assert res.derived_files == (res.derived_csv,)
+    assert res.derived_csv.is_file()
+    assert len(res.points) == 10
+
+    with res.derived_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert tuple(rows[0]) == F6_COLUMNS
+    assert len(rows) == 11
+
+    for pt in res.points:
+        assert pt.u_T_s > 0.0
+        assert pt.n_crossings_high >= 3
+
+    by_scen = res.by_scenario()
+    assert set(by_scen.keys()) == {"sun_earth", "earth_leo"}
+    for scen_name, summary in by_scen.items():
+        assert abs(summary.slope - 1.5) < 1e-3, f"{scen_name}: slope={summary.slope}"
+        assert summary.slope_within_3sigma is True, (
+            f"{scen_name}: |s-1.5|={abs(summary.slope-1.5)} vs 3*sigma={3*summary.sigma_slope}"
+        )
+        assert summary.sigma_GM > 0.0
+        assert abs(summary.GM_rel_err) < 1e-4, f"{scen_name}: GM_rel_err={summary.GM_rel_err}"
+
+    # Hilangnya pasangan Richardson N harus ditolak secara eksplisit
+    cfg_single_n = tmp_path / "e2d_single.yaml"
+    cfg_single_n.write_text(
+        """\
+id: e2d
+description: E2d tanpa pasangan Richardson
+scenario: sun_earth
+k: [0.9, 1.0, 1.1]
+integrator: verlet
+N: 500
+t_end: {orbits: 2}
+r_max_factor: 50
+""",
+        encoding="utf-8",
+    )
+    single_dir = tmp_path / "single_n"
+    run_experiment(cfg_single_n, data_dir=single_dir)
+    with pytest.raises(ValueError, match="Richardson"):
+        analyze_e2d(data_dir=single_dir)
+
+
+def test_supported_experiments_and_analyze_all_includes_e2_and_e2b_fallback(tmp_path: Path) -> None:
+    assert SUPPORTED_EXPERIMENTS == ("e1a", "e1b", "e2a", "e2b", "e2c", "e2d")
+
+    configs = {
+        "e1a": """\
+id: e1a
+description: Mini E1a untuk analyze all
+scenario: sun_earth
+k: 1.0
+integrator: verlet
+N: 20
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        "e2a": """\
+id: e2a
+description: Mini E2a untuk analyze all
+scenario: sun_earth
+k: 1.2
+integrator: verlet
+N: 20
+t_end: {orbits: 2}
+r_max_factor: 50
+""",
+        "e2c": """\
+id: e2c
+description: Mini E2c untuk analyze all
+scenario: sun_earth
+k: 1.2
+integrator: verlet
+N: 20
+t_end: {orbits: 1}
+r_max_factor: 50
+output_stride: 1
+""",
+        "e2d": """\
+id: e2d
+description: Mini E2d untuk analyze all
+scenario: sun_earth
+k: [0.9, 1.0, 1.1]
+integrator: verlet
+N: [20, 40]
+t_end: {orbits: 2}
+r_max_factor: 50
+""",
+    }
+    data_dir = tmp_path / "data"
+    for name, content in configs.items():
+        cfg = tmp_path / f"{name}.yaml"
+        cfg.write_text(content, encoding="utf-8")
+        run_experiment(cfg, data_dir=data_dir)
+
+    results = analyze_experiment("all", data_dir=data_dir)
+    assert [r.experiment for r in results] == ["e1a", "e2a", "e2b", "e2c", "e2d"]
+
+    derived_names = {p.name for res in results for p in res.derived_files}
+    assert derived_names == {"F1.csv", "F3.csv", "F4.csv", "F5.csv", "F6.csv", "F10.csv"}
+    for fname in derived_names:
+        assert (data_dir / "derived" / fname).is_file()
+
+
+

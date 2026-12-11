@@ -1,0 +1,11 @@
+id: e2d
+description: Validasi Hukum Kepler III (regresi log T terhadap log a dan pengukuran GM pada dua skenario)
+integrator: verlet
+N: [2000, 4000]
+t_end: {orbits: 5}
+r_max_factor: 50
+runs:
+  - scenario: sun_earth
+    k: [0.5, 0.7, 0.9, 1.0, 1.1, 1.2, 1.3]
+  - scenario: earth_leo
+    k: [1.0, 1.1, 1.2, 1.3]

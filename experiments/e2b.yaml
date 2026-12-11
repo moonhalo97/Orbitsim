@@ -1,0 +1,12 @@
+id: e2b
+description: Validasi Hukum Kepler I (residual bentuk konik r(theta) dan elemen oskulasi pada orbit terikat)
+integrator: verlet
+N: 2000
+r_max_factor: 50
+runs:
+  - scenario: sun_earth
+    k: [0.5, 0.7, 0.9, 1.0, 1.1, 1.2, 1.3]
+    t_end: {orbits: 3}
+  - scenario: earth_leo
+    k: 1.0
+    t_end: {orbits: 3}

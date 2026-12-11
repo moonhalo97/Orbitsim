@@ -1,0 +1,8 @@
+id: e2a
+description: Uji kekekalan energi mekanik spesifik dan momentum sudut spesifik jangka panjang (100 periode orbit)
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 200
+t_end: {orbits: 100}
+r_max_factor: 50
