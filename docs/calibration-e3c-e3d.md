@@ -29,9 +29,9 @@ Seluruh 4 **integrator** pada E3d memenuhi `p` dalam `±0,15` dari `{1, 1, 2, 4}
 ## Analisis akar penyebab temuan E3c
 
 1. **Mengapa Euler eksplisit berstatus `"tidak cukup"` di E3c (`1/9` titik tersisa)?**
-   - Selama 1 **periode orbit** elips `k = 1,2` (`T_orbit ≈ 1,753 T_acuan`), Euler eksplisit menumpuk energi positif (`δε` terus naik) dan mengalami galat fase besar.
+   - Selama 1 **periode orbit** elips `k = 1,2` (`a ≈ 1,786 r₀`, `T_orbit ≈ 2,386 T_acuan`), Euler eksplisit menumpuk energi positif (`δε` terus naik) dan mengalami galat fase besar.
    - Akibatnya `e_glob` turun dari `5,207` (`N = 25`) ke `1,464 × 10⁻¹` (`N = 3200`) dan baru menembus ambang asimtotik `e_glob ≤ 10⁻¹` pada `N = 6400` (`e_glob = 7,339 × 10⁻²`).
-   - Sesuai aturan regresi PRD §6.3, karena tersisa kurang dari 3 titik valid, status dilaporkan `"tidak cukup"` dan tidak memaksakan regresi pada titik non-asimtotik. Laju konvergensi lokal pada pasangan terhalus `N = 3200 → 6400` adalah `log₂(0,14642 / 0,073392) = 0,996`, konsisten dengan orde 1.
+   - Sesuai aturan regresi PRD §6.3, karena tersisa kurang dari 3 titik valid, status dilaporkan `"tidak cukup"` dan tidak memaksakan regresi pada titik non-asimtotik. Kemiringan lokal pada pasangan terhalus `N = 3200 → 6400` adalah `log₂(0,14642 / 0,073392) = 0,996`, konsisten dengan orde 1.
 
 2. **Mengapa Euler–Cromer menunjukkan `p_observed = 2,0005` pada titik akhir `1 T_orbit` di E3c, padahal ordonya 1?**
    - Setiap **run** dimulai di **apsis** (`v_r(0) = 0`). Pada sistem Hamiltonian terpisah (separabel), skema Euler–Cromer setara hingga pergeseran setengah langkah dengan Velocity Verlet (konjugasi simplektik `O(Δt)` pada peta kondisi awal/akhir), sehingga galat periode orbit (galat fase kumulatif setelah tepat 1 putaran penuh) berordo `O(Δt²)` sementara osilasi radial di tengah orbit tetap berordo `O(Δt)`.

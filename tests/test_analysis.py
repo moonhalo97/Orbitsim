@@ -6,6 +6,7 @@ import ast
 import csv
 import json
 import math
+import re
 import shutil
 from pathlib import Path
 
@@ -1543,10 +1544,30 @@ r_max_factor: 50
     assert "galat numerik" in md_text.lower()
     assert "tidak cukup" in md_text
     assert "F9.csv" in md_text
+    assert "non-asimtotik" in md_text
+    assert "non_asymptotic" not in md_text
+    assert "round_off_floor" not in md_text
+    assert "(r_maks,run − r_min,run)/r₀" in md_text
+    assert "meta.json" in md_text
+    assert "e3b__searches.json" in md_text
+    e3c_run_ids = payload["provenance"]["sources"]["e3c"]["run_ids"]
+    assert any(rid in md_text for rid in e3c_run_ids)
     for commit in payload["provenance"]["source_commits"]:
         assert commit in md_text
 
+    table_blocks: list[list[str]] = []
+    current_block: list[str] = []
+    for raw_line in md_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            current_block.append(stripped)
+        elif current_block:
+            table_blocks.append(current_block)
+            current_block = []
+    if current_block:
+        table_blocks.append(current_block)
 
-
-
-
+    assert len(table_blocks) >= 6
+    for block in table_blocks:
+        col_counts = [len(re.split(r"(?<!\\)\|", row)) for row in block]
+        assert len(set(col_counts)) == 1

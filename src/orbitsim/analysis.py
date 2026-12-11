@@ -38,7 +38,7 @@ from orbitsim.io import (
     read_search_results,
     search_results_path,
 )
-from orbitsim.kepler import analytic_state, analytic_states, conic_radius
+from orbitsim.kepler import analytic_states, conic_radius
 from orbitsim.physics import (
     osculating_elements_array,
     specific_angular_momentum,
@@ -2063,7 +2063,8 @@ def fit_convergence_order(
     n_used = len(used_dts)
     n_excluded = n_total - n_used
 
-    if n_used < min_points:
+    log_dt = np.log10(np.asarray(used_dts, dtype=np.float64)) if n_used >= min_points else np.empty(0)
+    if n_used < min_points or float(np.ptp(log_dt)) <= 0.0:
         return ConvergenceFitResult(
             status="tidak cukup",
             expected_order=expected_order,
@@ -2078,23 +2079,7 @@ def fit_convergence_order(
             points=tuple(points),
         )
 
-    log_dt = np.log10(np.asarray(used_dts, dtype=np.float64))
     log_e = np.log10(np.asarray(used_errs, dtype=np.float64))
-    if float(np.ptp(log_dt)) <= 0.0:
-        return ConvergenceFitResult(
-            status="tidak cukup",
-            expected_order=expected_order,
-            n_total=n_total,
-            n_used=n_used,
-            n_excluded=n_excluded,
-            p=None,
-            sigma_p=None,
-            intercept=None,
-            sigma_intercept=None,
-            within_order_tol=None,
-            points=tuple(points),
-        )
-
     p, sigma_p, intercept, sigma_intercept = linear_regression_with_stderr(log_dt, log_e)
     within_tol = None if expected_order is None else (abs(p - expected_order) <= order_tol)
 
@@ -2840,6 +2825,18 @@ def _convergence_calibration_note(
     return ""
 
 
+@dataclass(frozen=True, slots=True)
+class _ConvergenceRunMetric:
+    """Metrik terukur per run sebelum regresi orde konvergensi."""
+
+    run: RawRun
+    e_glob: float
+    max_pos_err_over_a: float
+    max_abs_rel_eps_err: float
+    a_abs: float
+    orbit_class: OrbitClass
+
+
 def _compute_convergence_experiment(
     root: Path,
     experiment: str,
@@ -2852,10 +2849,7 @@ def _compute_convergence_experiment(
         )
     )
 
-    grouped: dict[
-        IntegratorName,
-        list[tuple[RawRun, float, float, float, float, OrbitClass]],
-    ] = {}
+    grouped: dict[IntegratorName, list[_ConvergenceRunMetric]] = {}
     for run in raw_runs:
         meta = run.metadata
         ic = _make_ic_from_meta(meta)
@@ -2865,14 +2859,20 @@ def _compute_convergence_experiment(
                 f"diterima a={ic.a!r} pada run {meta.run_id!r}."
             )
         a_abs = abs(ic.a)
-        ana_end = analytic_state(ic, float(run.t[-1]))
-        e_glob = math.hypot(float(run.x[-1]) - ana_end.x, float(run.y[-1]) - ana_end.y) / a_abs
         _, _, pos_err_arr = _compute_position_error_over_a(run, ic)
+        e_glob = float(pos_err_arr[-1])
         max_pos_err_over_a = float(np.max(pos_err_arr))
         series = _compute_conservation_series(run)
         max_abs_rel_eps_err = float(np.max(np.abs(series.rel_eps)))
         grouped.setdefault(meta.integrator, []).append(
-            (run, e_glob, max_pos_err_over_a, max_abs_rel_eps_err, a_abs, ic.orbit_class)
+            _ConvergenceRunMetric(
+                run=run,
+                e_glob=e_glob,
+                max_pos_err_over_a=max_pos_err_over_a,
+                max_abs_rel_eps_err=max_abs_rel_eps_err,
+                a_abs=a_abs,
+                orbit_class=ic.orbit_class,
+            )
         )
 
     all_points: list[ConvergencePoint] = []
@@ -2882,23 +2882,23 @@ def _compute_convergence_experiment(
         grouped.items(),
         key=lambda item: _INTEGRATOR_ORDER.get(item[0], 99),
     ):
-        entries.sort(key=lambda item: item[0].metadata.N)
-        scenarios_in_group = {item[0].metadata.scenario for item in entries}
-        ks_in_group = {format_k_token(item[0].metadata.k) for item in entries}
+        entries.sort(key=lambda item: item.run.metadata.N)
+        scenarios_in_group = {item.run.metadata.scenario for item in entries}
+        ks_in_group = {format_k_token(item.run.metadata.k) for item in entries}
         if len(scenarios_in_group) > 1 or len(ks_in_group) > 1:
             raise ValueError(
                 f"Eksperimen konvergensi {experiment!r} untuk integrator {integ!r} "
                 "tidak boleh mencampur skenario atau nilai k."
             )
 
-        first_meta = entries[0][0].metadata
-        orbit_type = entries[0][5]
+        first_meta = entries[0].run.metadata
+        orbit_type = entries[0].orbit_class
         expected_order = get_integrator(integ).order
 
-        dt_vals = [item[0].metadata.dt_s for item in entries]
-        e_glob_vals = [item[1] for item in entries]
-        max_pos_vals = [item[2] for item in entries]
-        terms = tuple(item[0].metadata.termination_reason for item in entries)
+        dt_vals = [item.run.metadata.dt_s for item in entries]
+        e_glob_vals = [item.e_glob for item in entries]
+        max_pos_vals = [item.max_pos_err_over_a for item in entries]
+        terms = tuple(item.run.metadata.termination_reason for item in entries)
 
         fit = fit_convergence_order(
             dt_vals,
@@ -2921,16 +2921,15 @@ def _compute_convergence_experiment(
         )
 
         integ_points: list[ConvergencePoint] = []
-        for (run, e_glob, max_pos_err, max_eps_err, a_abs, orb_cls), pt_filter in zip(
-            entries, fit.points, strict=True
-        ):
-            meta = run.metadata
+        for entry, pt_filter in zip(entries, fit.points, strict=True):
+            meta = entry.run.metadata
+            e_glob = entry.e_glob
             log10_e_glob = (
                 math.log10(e_glob) if (math.isfinite(e_glob) and e_glob > 0.0) else None
             )
             pt = ConvergencePoint(
                 experiment=experiment,
-                orbit_type=orb_cls,
+                orbit_type=entry.orbit_class,
                 run_id=meta.run_id,
                 scenario=meta.scenario,
                 k=meta.k,
@@ -2942,12 +2941,12 @@ def _compute_convergence_experiment(
                 t_end_s=meta.t_end_s,
                 t_stop_s=meta.t_stop_s,
                 termination_reason=meta.termination_reason,
-                a_abs_m=a_abs,
+                a_abs_m=entry.a_abs,
                 e_glob=e_glob,
                 log10_dt_s=math.log10(meta.dt_s),
                 log10_e_glob=log10_e_glob,
-                max_pos_err_over_a=max_pos_err,
-                max_abs_rel_eps_err=max_eps_err,
+                max_pos_err_over_a=entry.max_pos_err_over_a,
+                max_abs_rel_eps_err=entry.max_abs_rel_eps_err,
                 included_in_fit=pt_filter.included_in_fit,
                 exclusion_reason=pt_filter.exclusion_reason,
                 git_commit=meta.git_commit,
@@ -3035,39 +3034,38 @@ def _write_f9_csv(
     return out_csv
 
 
+def _analyze_convergence_target(
+    target: Literal["e3c", "e3d"],
+    *,
+    data_dir: Path | str = Path("data"),
+) -> ConvergenceAnalysisResult:
+    root = Path(data_dir)
+    computed: dict[
+        str,
+        tuple[list[ConvergencePoint], list[ConvergenceIntegratorSummary]],
+    ] = {target: _compute_convergence_experiment(root, target)}
+    other: Literal["e3c", "e3d"] = "e3d" if target == "e3c" else "e3c"
+    if list_runs(data_dir=root, experiment=other):
+        computed[other] = _compute_convergence_experiment(root, other)
+    sections = [computed[exp] for exp in ("e3c", "e3d") if exp in computed]
+    out_csv = _write_f9_csv(root / DERIVED_SUBDIR / F9_FILENAME, sections)
+    target_pts, target_sums = computed[target]
+    return ConvergenceAnalysisResult(
+        experiment=target,
+        derived_csv=out_csv,
+        points=tuple(target_pts),
+        integrators=tuple(target_sums),
+    )
+
+
 def analyze_e3c(*, data_dir: Path | str = Path("data")) -> ConvergenceAnalysisResult:
     """Analisis konvergensi langkah waktu pada orbit elips (E3c) dan tulis F9.csv."""
-    root = Path(data_dir)
-    pts_c, sums_c = _compute_convergence_experiment(root, "e3c")
-    sections: list[tuple[list[ConvergencePoint], list[ConvergenceIntegratorSummary]]] = [
-        (pts_c, sums_c)
-    ]
-    if list_runs(data_dir=root, experiment="e3d"):
-        sections.append(_compute_convergence_experiment(root, "e3d"))
-    out_csv = _write_f9_csv(root / DERIVED_SUBDIR / F9_FILENAME, sections)
-    return ConvergenceAnalysisResult(
-        experiment="e3c",
-        derived_csv=out_csv,
-        points=tuple(pts_c),
-        integrators=tuple(sums_c),
-    )
+    return _analyze_convergence_target("e3c", data_dir=data_dir)
 
 
 def analyze_e3d(*, data_dir: Path | str = Path("data")) -> ConvergenceAnalysisResult:
     """Analisis konvergensi langkah waktu pada lintasan hiperbola (E3d) dan tulis F9.csv."""
-    root = Path(data_dir)
-    pts_d, sums_d = _compute_convergence_experiment(root, "e3d")
-    sections: list[tuple[list[ConvergencePoint], list[ConvergenceIntegratorSummary]]] = []
-    if list_runs(data_dir=root, experiment="e3c"):
-        sections.append(_compute_convergence_experiment(root, "e3c"))
-    sections.append((pts_d, sums_d))
-    out_csv = _write_f9_csv(root / DERIVED_SUBDIR / F9_FILENAME, sections)
-    return ConvergenceAnalysisResult(
-        experiment="e3d",
-        derived_csv=out_csv,
-        points=tuple(pts_d),
-        integrators=tuple(sums_d),
-    )
+    return _analyze_convergence_target("e3d", data_dir=data_dir)
 
 
 def _read_csv_dicts(path: Path) -> list[dict[str, str]]:
@@ -3165,8 +3163,7 @@ def _summarize_f9_rows(
         grouped.setdefault((exp_id, integ), []).append(row)
         by_exp_rows.setdefault(exp_id, []).append(row)
 
-    ordered_exps = ["e3c", "e3d", *(sorted(k for k in by_exp_rows if k not in {"e3c", "e3d"}))]
-    for exp_id in ordered_exps:
+    for exp_id in ("e3c", "e3d"):
         exp_rows = by_exp_rows.get(exp_id)
         if not exp_rows:
             continue
@@ -3186,7 +3183,7 @@ def _summarize_f9_rows(
                 grouped[(exp_id, integ)],
                 key=lambda r: _req_int(r.get("N"), "N", f9_path),
             )
-            r0 = grp[0]
+            first_row = grp[0]
             finest = grp[-1]
             n_used_list: list[int] = []
             excluded_list: list[dict[str, object]] = []
@@ -3208,22 +3205,28 @@ def _summarize_f9_rows(
             exp_entries.append(
                 {
                     "experiment": exp_id,
-                    "orbit_type": r0.get("orbit_type", ""),
-                    "scenario": r0.get("scenario", ""),
-                    "k": _req_float(r0.get("k"), "k", f9_path),
+                    "orbit_type": first_row.get("orbit_type", ""),
+                    "scenario": first_row.get("scenario", ""),
+                    "k": _req_float(first_row.get("k"), "k", f9_path),
                     "integrator": integ,
                     "label": _integrator_label(integ),
-                    "expected_order": _req_int(r0.get("expected_order"), "expected_order", f9_path),
-                    "fit_status": r0.get("fit_status", ""),
-                    "p_observed": _opt_float(r0.get("p_observed")),
-                    "sigma_p": _opt_float(r0.get("sigma_p")),
-                    "fit_intercept": _opt_float(r0.get("fit_intercept")),
-                    "sigma_intercept": _opt_float(r0.get("sigma_intercept")),
-                    "within_order_tol": _opt_bool(r0.get("within_order_tol")),
-                    "n_points_total": _req_int(r0.get("n_points_total"), "n_points_total", f9_path),
-                    "n_points_used": _req_int(r0.get("n_points_used"), "n_points_used", f9_path),
+                    "expected_order": _req_int(
+                        first_row.get("expected_order"), "expected_order", f9_path
+                    ),
+                    "fit_status": first_row.get("fit_status", ""),
+                    "p_observed": _opt_float(first_row.get("p_observed")),
+                    "sigma_p": _opt_float(first_row.get("sigma_p")),
+                    "fit_intercept": _opt_float(first_row.get("fit_intercept")),
+                    "sigma_intercept": _opt_float(first_row.get("sigma_intercept")),
+                    "within_order_tol": _opt_bool(first_row.get("within_order_tol")),
+                    "n_points_total": _req_int(
+                        first_row.get("n_points_total"), "n_points_total", f9_path
+                    ),
+                    "n_points_used": _req_int(
+                        first_row.get("n_points_used"), "n_points_used", f9_path
+                    ),
                     "n_points_excluded": _req_int(
-                        r0.get("n_points_excluded"), "n_points_excluded", f9_path
+                        first_row.get("n_points_excluded"), "n_points_excluded", f9_path
                     ),
                     "n_values_used": n_used_list,
                     "excluded_points": excluded_list,
@@ -3232,9 +3235,9 @@ def _summarize_f9_rows(
                     "max_abs_rel_eps_err_finest": _req_float(
                         finest.get("max_abs_rel_eps_err"), "max_abs_rel_eps_err", f9_path
                     ),
-                    "p_max_pos": _opt_float(r0.get("p_max_pos")),
-                    "sigma_p_max_pos": _opt_float(r0.get("sigma_p_max_pos")),
-                    "calibration_note": r0.get("calibration_note", ""),
+                    "p_max_pos": _opt_float(first_row.get("p_max_pos")),
+                    "sigma_p_max_pos": _opt_float(first_row.get("sigma_p_max_pos")),
+                    "calibration_note": first_row.get("calibration_note", ""),
                     "git_commits": _unique_commits(grp),
                     "run_ids": _unique_ordered(grp, "run_id"),
                 }
@@ -3268,13 +3271,13 @@ def _summarize_f3_rows(
 
     out: list[dict[str, object]] = []
     for rid, grp in by_run.items():
-        r0 = grp[0]
-        integ = r0.get("integrator", "").strip()
-        t_orb = _opt_float(r0.get("T_orbit_s"))
-        t_stop_s = _req_float(r0.get("t_stop_s"), "t_stop_s", f3_path)
+        first_row = grp[0]
+        integ = first_row.get("integrator", "").strip()
+        t_orb = _opt_float(first_row.get("T_orbit_s"))
+        t_stop_s = _req_float(first_row.get("t_stop_s"), "t_stop_s", f3_path)
         t_stop_orbits = None if (t_orb is None or t_orb <= 0.0) else t_stop_s / t_orb
-        first_10 = _opt_float(r0.get("first_10_orbits_max_abs_rel_eps_err"))
-        last_10 = _opt_float(r0.get("last_10_orbits_max_abs_rel_eps_err"))
+        first_10 = _opt_float(first_row.get("first_10_orbits_max_abs_rel_eps_err"))
+        last_10 = _opt_float(first_row.get("last_10_orbits_max_abs_rel_eps_err"))
         ratio = (
             None
             if (first_10 is None or last_10 is None or first_10 <= 0.0)
@@ -3284,32 +3287,32 @@ def _summarize_f3_rows(
         out.append(
             {
                 "run_id": rid,
-                "scenario": r0.get("scenario", ""),
-                "k": _req_float(r0.get("k"), "k", f3_path),
+                "scenario": first_row.get("scenario", ""),
+                "k": _req_float(first_row.get("k"), "k", f3_path),
                 "integrator": integ,
                 "label": _integrator_label(integ),
-                "N": _req_int(r0.get("N"), "N", f3_path),
-                "termination_reason": r0.get("termination_reason", ""),
+                "N": _req_int(first_row.get("N"), "N", f3_path),
+                "termination_reason": first_row.get("termination_reason", ""),
                 "t_stop_s": t_stop_s,
                 "t_stop_orbits": t_stop_orbits,
-                "escaped_at_s": _opt_float(r0.get("escaped_at_s")),
-                "escaped_at_orbits": _opt_float(r0.get("escaped_at_orbits")),
-                "annotation": r0.get("annotation", ""),
+                "escaped_at_s": _opt_float(first_row.get("escaped_at_s")),
+                "escaped_at_orbits": _opt_float(first_row.get("escaped_at_orbits")),
+                "annotation": first_row.get("annotation", ""),
                 "max_abs_rel_eps_err": _req_float(
-                    r0.get("max_abs_rel_eps_err"), "max_abs_rel_eps_err", f3_path
+                    first_row.get("max_abs_rel_eps_err"), "max_abs_rel_eps_err", f3_path
                 ),
                 "max_abs_rel_h_err": _req_float(
-                    r0.get("max_abs_rel_h_err"), "max_abs_rel_h_err", f3_path
+                    first_row.get("max_abs_rel_h_err"), "max_abs_rel_h_err", f3_path
                 ),
                 "first_10_orbits_max_abs_rel_eps_err": first_10,
                 "last_10_orbits_max_abs_rel_eps_err": last_10,
                 "last_to_first_10_ratio": ratio,
                 "abs_rel_eps_drift_slope_per_orbit": _opt_float(
-                    r0.get("abs_rel_eps_drift_slope_per_orbit")
+                    first_row.get("abs_rel_eps_drift_slope_per_orbit")
                 ),
                 "max_pos_err_over_a": max_pos_err,
                 "final_pos_err_over_a": final_pos_err,
-                "git_commit": r0.get("git_commit", "").strip(),
+                "git_commit": first_row.get("git_commit", "").strip(),
             }
         )
 
@@ -3340,9 +3343,9 @@ def _summarize_f6_rows(rows: list[dict[str, str]], f6_path: Path) -> list[dict[s
     out: list[dict[str, object]] = []
     for scen in sorted_scenarios:
         grp = by_scen[scen]
-        r0 = grp[0]
-        slope = _req_float(r0.get("slope"), "slope", f6_path)
-        sigma_slope = _req_float(r0.get("sigma_slope"), "sigma_slope", f6_path)
+        first_row = grp[0]
+        slope = _req_float(first_row.get("slope"), "slope", f6_path)
+        sigma_slope = _req_float(first_row.get("sigma_slope"), "sigma_slope", f6_path)
         run_ids = list(
             dict.fromkeys(
                 rid
@@ -3354,23 +3357,27 @@ def _summarize_f6_rows(rows: list[dict[str, str]], f6_path: Path) -> list[dict[s
         out.append(
             {
                 "scenario": scen,
-                "integrator": r0.get("integrator", "").strip(),
+                "integrator": first_row.get("integrator", "").strip(),
                 "n_points": len(grp),
-                "N_low": _req_int(r0.get("N_low"), "N_low", f6_path),
-                "N_high": _req_int(r0.get("N_high"), "N_high", f6_path),
+                "N_low": _req_int(first_row.get("N_low"), "N_low", f6_path),
+                "N_high": _req_int(first_row.get("N_high"), "N_high", f6_path),
                 "slope": slope,
                 "sigma_slope": sigma_slope,
                 "slope_within_3sigma": abs(slope - 1.5) <= 3.0 * sigma_slope,
-                "intercept": _req_float(r0.get("intercept"), "intercept", f6_path),
-                "sigma_intercept": _req_float(r0.get("sigma_intercept"), "sigma_intercept", f6_path),
-                "b_fixed_slope": _req_float(r0.get("b_fixed_slope"), "b_fixed_slope", f6_path),
-                "sigma_b_fixed_slope": _req_float(
-                    r0.get("sigma_b_fixed_slope"), "sigma_b_fixed_slope", f6_path
+                "intercept": _req_float(first_row.get("intercept"), "intercept", f6_path),
+                "sigma_intercept": _req_float(
+                    first_row.get("sigma_intercept"), "sigma_intercept", f6_path
                 ),
-                "GM_ref": _req_float(r0.get("GM_ref"), "GM_ref", f6_path),
-                "GM_measured": _req_float(r0.get("GM_measured"), "GM_measured", f6_path),
-                "sigma_GM": _req_float(r0.get("sigma_GM"), "sigma_GM", f6_path),
-                "GM_rel_err": _req_float(r0.get("GM_rel_err"), "GM_rel_err", f6_path),
+                "b_fixed_slope": _req_float(
+                    first_row.get("b_fixed_slope"), "b_fixed_slope", f6_path
+                ),
+                "sigma_b_fixed_slope": _req_float(
+                    first_row.get("sigma_b_fixed_slope"), "sigma_b_fixed_slope", f6_path
+                ),
+                "GM_ref": _req_float(first_row.get("GM_ref"), "GM_ref", f6_path),
+                "GM_measured": _req_float(first_row.get("GM_measured"), "GM_measured", f6_path),
+                "sigma_GM": _req_float(first_row.get("sigma_GM"), "sigma_GM", f6_path),
+                "GM_rel_err": _req_float(first_row.get("GM_rel_err"), "GM_rel_err", f6_path),
                 "unit_GM": "m^3 s^-2",
                 "run_ids": run_ids,
                 "git_commits": _unique_commits(grp),
@@ -3430,7 +3437,7 @@ def _summarize_f8_rows(rows: list[dict[str, str]], f8_path: Path) -> dict[str, l
         )
 
     ordered: dict[str, list[dict[str, object]]] = {}
-    for key in ("e3b_1", "e3b_2", "e3b_3", *(sorted(k for k in by_sub if k not in {"e3b_1", "e3b_2", "e3b_3"}))):
+    for key in ("e3b_1", "e3b_2", "e3b_3"):
         if key in by_sub:
             ordered[key] = by_sub[key]
     return ordered
@@ -3462,14 +3469,14 @@ def _summarize_validation_overview(
         collisions: list[str] = []
         parabolic_runs: list[str] = []
         for rid, grp in by_run_f1.items():
-            r0 = grp[0]
-            if r0.get("orbit_class_analytic") == r0.get("orbit_class_numeric"):
+            first_row = grp[0]
+            if first_row.get("orbit_class_analytic") == first_row.get("orbit_class_numeric"):
                 n_match += 1
-            if r0.get("termination_reason") == "collision":
+            if first_row.get("termination_reason") == "collision":
                 collisions.append(rid)
-            if r0.get("orbit_class_analytic") == "parabolic":
+            if first_row.get("orbit_class_analytic") == "parabolic":
                 parabolic_runs.append(rid)
-            c_err = _opt_float(r0.get("closure_err_over_r0"))
+            c_err = _opt_float(first_row.get("closure_err_over_r0"))
             if c_err is not None:
                 closures.append(c_err)
         overview["e1a"] = {
@@ -3496,13 +3503,13 @@ def _summarize_validation_overview(
         }
         e1b_entries: list[dict[str, object]] = []
         for rid, grp in by_run_f2.items():
-            r0 = grp[0]
+            first_row = grp[0]
             rel_eps_vals = [_req_float(r.get("rel_eps_err"), "rel_eps_err", f2_path) for r in grp]
             pos_vals = [_req_float(r.get("pos_err_over_a"), "pos_err_over_a", f2_path) for r in grp]
             e1b_entries.append(
                 {
                     "run_id": rid,
-                    "integrator": r0.get("integrator", "").strip(),
+                    "integrator": first_row.get("integrator", "").strip(),
                     "final_rel_eps_err": rel_eps_vals[-1],
                     "max_abs_rel_eps_err": max(abs(v) for v in rel_eps_vals),
                     "max_pos_err_over_a": max(pos_vals),
@@ -3662,6 +3669,21 @@ def _md_pm(val: object, err: object, *, val_fmt: str = ".4f", err_fmt: str = ".4
     return f"{format(v, val_fmt)} ± {format(u, err_fmt)}"
 
 
+def _format_metadata_traceability(exp_id: str, run_ids: Sequence[str]) -> str:
+    if exp_id == "e3b":
+        if not run_ids:
+            return "`runs/e3b__searches.json`"
+        if len(run_ids) <= 2:
+            joined = ", ".join(f"`{rid}`" for rid in run_ids)
+            return f"`runs/e3b__searches.json` ({joined})"
+        return f"`runs/e3b__searches.json` (`{run_ids[0]}` … `{run_ids[-1]}`, {len(run_ids)} run)"
+    if not run_ids:
+        return "—"
+    if len(run_ids) <= 2:
+        return ", ".join(f"`runs/{rid}/meta.json`" for rid in run_ids)
+    return f"`runs/{run_ids[0]}/meta.json` … `runs/{run_ids[-1]}/meta.json` ({len(run_ids)} berkas)"
+
+
 def _render_summary_markdown(
     *,
     orbitsim_version: str,
@@ -3703,6 +3725,11 @@ def _render_summary_markdown(
             "parabolic": "Lintasan parabola",
             "hyperbolic": "Lintasan hiperbola",
         }
+        reason_labels = {
+            "non_asymptotic": "non-asimtotik (> 10⁻¹)",
+            "round_off_floor": "lantai round-off (< 10⁻¹¹)",
+            "early_termination": "henti dini",
+        }
         for item in conv_rows:
             exp_id = str(item["experiment"]).upper()
             orbit_name = orbit_labels.get(str(item["orbit_type"]), str(item["orbit_type"]))
@@ -3711,7 +3738,10 @@ def _render_summary_markdown(
             p_str = _md_pm(item["p_observed"], item["sigma_p"], val_fmt=".4f", err_fmt=".4f")
             excl_pts = cast(list[dict[str, object]], item["excluded_points"])
             excl_str = (
-                "; ".join(f"N={pt['N']} ({pt['reason']})" for pt in excl_pts)
+                "; ".join(
+                    f"N={pt['N']} ({reason_labels.get(str(pt['reason']), str(pt['reason']))})"
+                    for pt in excl_pts
+                )
                 if excl_pts
                 else "—"
             )
@@ -3779,7 +3809,7 @@ def _render_summary_markdown(
                 [
                     "### E3b-1 — Pencarian Orbit Lingkaran (`k_lingkar ± u`)",
                     "",
-                    "| `N` | `k_lingkar ± u` | `\\|k_lingkar − 1\\|` | Nilai objektif `(r_maks − r_min)/r₀` |",
+                    "| `N` | `k_lingkar ± u` | `\\|k_lingkar − 1\\|` | Nilai objektif `(r_maks,run − r_min,run)/r₀` |",
                     "|---:|---|---:|---:|",
                 ]
             )
@@ -3840,13 +3870,13 @@ def _render_summary_markdown(
             d1 = cast(dict[str, object], validation_overview["e1a"])
             lines.append(
                 f"| `E1a` | `F1.csv` | {d1['n_classification_matches']}/{d1['n_runs']} cocok klasifikasi; "
-                f"`maks |r(T_orbit) − r(0)|/r₀` = {_md_sci(d1['max_closure_err_over_r0'])} |"
+                f"`maks \\|r(T_orbit) − r(0)\\|/r₀` = {_md_sci(d1['max_closure_err_over_r0'])} |"
             )
         if "e1b" in validation_overview:
             d1b = cast(dict[str, object], validation_overview["e1b"])
             ints_1b = cast(list[dict[str, object]], d1b["integrators"])
             desc_1b = "; ".join(
-                f"`{row['integrator']}`: `maks |δε|`={_md_sci(row['max_abs_rel_eps_err'])}"
+                f"`{row['integrator']}`: `maks \\|δε\\|`={_md_sci(row['max_abs_rel_eps_err'])}"
                 for row in ints_1b
             )
             lines.append(f"| `E1b` | `F2.csv` | {desc_1b} |")
@@ -3854,23 +3884,23 @@ def _render_summary_markdown(
             d2b = cast(dict[str, object], validation_overview["e2b"])
             lines.append(
                 f"| `E2b` | `F4.csv` | {d2b['n_meets_target_osculating']}/{d2b['n_runs']} lolos elemen oskulasi `< 10⁻³`; "
-                f"`maks |Δr/p|` (`ω` oskulasi) = {_md_sci(d2b['max_abs_conic_residual_osc_omega_over_p'])} |"
+                f"`maks \\|Δr/p\\|` (`ω` oskulasi) = {_md_sci(d2b['max_abs_conic_residual_osc_omega_over_p'])} |"
             )
         if "e2c" in validation_overview:
             d2c = cast(dict[str, object], validation_overview["e2c"])
             ints_2c = cast(list[dict[str, object]], d2c["integrators"])
             desc_2c = "; ".join(
-                f"`{row['integrator']}`: `maks |δ(dA/dt)|`={_md_sci(row['max_abs_rel_dA_dt_err'])}"
+                f"`{row['integrator']}`: `maks \\|δ(dA/dt)\\|`={_md_sci(row['max_abs_rel_dA_dt_err'])}"
                 for row in ints_2c
             )
             lines.append(
-                f"| `E2c` | `F5.csv` | {d2c['n_sectors']} juring (`maks |δA|` = {_md_sci(d2c['max_abs_sector_area_rel_err'])}); {desc_2c} |"
+                f"| `E2c` | `F5.csv` | {d2c['n_sectors']} juring (`maks \\|δA\\|` = {_md_sci(d2c['max_abs_sector_area_rel_err'])}); {desc_2c} |"
             )
         if "e3a" in validation_overview:
             d3a = cast(dict[str, object], validation_overview["e3a"])
             lines.append(
                 f"| `E3a` | `F7.csv` | {d3a['n_meets_target']}/{d3a['n_runs']} lolos target `< 10⁻³`; "
-                f"`maks |res_rel|` = {_md_sci(d3a['max_abs_rel_residual'])}; pergantian tanda `ε` di `√2`: "
+                f"`maks \\|res_rel\\|` = {_md_sci(d3a['max_abs_rel_residual'])}; pergantian tanda `ε` di `√2`: "
                 f"{'ya' if d3a['eps_changes_sign_at_sqrt2'] else 'tidak'} |"
             )
         lines.append("")
@@ -3880,20 +3910,24 @@ def _render_summary_markdown(
             [
                 "## 6. Keterlacakan Berkas Sumber Data Turunan",
                 "",
-                "| Eksperimen | Berkas turunan | Jumlah run/entri | Commit git sumber |",
-                "|---|---|---:|---|",
+                "| Eksperimen | Berkas turunan | Jumlah run/entri | Referensi metadata (`run_id` / berkas) | Commit git sumber |",
+                "|---|---|---:|---|---|",
             ]
         )
         order_exp = ("e1a", "e1b", "e2a", "e2b", "e2c", "e2d", "e3a", "e3b", "e3c", "e3d")
-        ordered_src = [*order_exp, *(sorted(k for k in sources if k not in order_exp))]
-        for exp_id in ordered_src:
+        for exp_id in order_exp:
             if exp_id not in sources:
                 continue
             src = sources[exp_id]
             commits = cast(list[str], src["git_commits"])
             commit_str = ", ".join(f"`{c}`" for c in commits) if commits else "—"
+            meta_ref = _format_metadata_traceability(
+                exp_id,
+                cast(Sequence[str], src.get("run_ids", ())),
+            )
             lines.append(
-                f"| `{exp_id.upper()}` | `{src['derived_file']}` | {src['n_records']} | {commit_str} |"
+                f"| `{exp_id.upper()}` | `{src['derived_file']}` | {src['n_records']} | "
+                f"{meta_ref} | {commit_str} |"
             )
         lines.append("")
 
@@ -3933,7 +3967,7 @@ def generate_summary(*, data_dir: Path | str = Path("data")) -> SummaryAnalysisR
         conservation_e2a = _summarize_f3_rows(f3_rows, f3_path, f10_rows)
         sources["e2a"] = {
             "derived_file": f"{F3_FILENAME}, {F10_FILENAME}" if f10_rows else F3_FILENAME,
-            "git_commits": _unique_commits(f3_rows),
+            "git_commits": _unique_commits([*f3_rows, *(f10_rows or [])]),
             "n_records": len(conservation_e2a),
             "run_ids": [str(item["run_id"]) for item in conservation_e2a],
         }
@@ -3976,9 +4010,7 @@ def generate_summary(*, data_dir: Path | str = Path("data")) -> SummaryAnalysisR
     generated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     source_commits = sorted(all_commits)
     exp_order = ("e1a", "e1b", "e2a", "e2b", "e2c", "e2d", "e3a", "e3b", "e3c", "e3d")
-    available_experiments = [
-        exp for exp in exp_order if exp in sources
-    ] + sorted(exp for exp in sources if exp not in exp_order)
+    available_experiments = [exp for exp in exp_order if exp in sources]
 
     provenance: dict[str, object] = {
         "orbitsim_version": __version__,
