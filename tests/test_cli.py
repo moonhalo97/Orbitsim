@@ -241,6 +241,63 @@ searches:
         assert f"data/{RUNS_SUBDIR}/e3b__searches.json" in zf.namelist()
 
 
+def test_cli_smoke_analyze_e3c_e3d_and_summary(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    parser = build_parser()
+    args_sum = parser.parse_args(["analyze", "summary", "--data-dir", "/tmp/d"])
+    assert args_sum.command == "analyze"
+    assert args_sum.experiment == "summary"
+
+    cfg_e3c = tmp_path / "e3c_cli.yaml"
+    cfg_e3c.write_text(
+        """\
+id: e3c
+description: Smoke CLI E3c
+scenario: sun_earth
+k: 1.2
+integrator: verlet
+N: [50, 100, 200]
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        encoding="utf-8",
+    )
+    cfg_e3d = tmp_path / "e3d_cli.yaml"
+    cfg_e3d.write_text(
+        """\
+id: e3d
+description: Smoke CLI E3d
+scenario: sun_earth
+k: 1.6
+integrator: verlet
+N: [50, 100, 200]
+t_end: {ref_periods: 2}
+r_max_factor: 50
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    assert main(["run", str(cfg_e3c), "--data-dir", str(data_dir)]) == 0
+    assert main(["run", str(cfg_e3d), "--data-dir", str(data_dir)]) == 0
+    capsys.readouterr()
+
+    assert main(["analyze", "e3c", "--data-dir", str(data_dir)]) == 0
+    assert "F9.csv" in capsys.readouterr().out
+    assert (data_dir / DERIVED_SUBDIR / "F9.csv").is_file()
+
+    assert main(["analyze", "e3d", "--data-dir", str(data_dir)]) == 0
+    assert "F9.csv" in capsys.readouterr().out
+    assert (data_dir / DERIVED_SUBDIR / "F9.csv").is_file()
+
+    assert main(["analyze", "summary", "--data-dir", str(data_dir)]) == 0
+    out_sum = capsys.readouterr().out
+    assert "summary.json" in out_sum
+    assert "summary.md" in out_sum
+    assert (data_dir / DERIVED_SUBDIR / "summary.json").is_file()
+    assert (data_dir / DERIVED_SUBDIR / "summary.md").is_file()
 
 
 def test_cli_returns_nonzero_on_error_cases(

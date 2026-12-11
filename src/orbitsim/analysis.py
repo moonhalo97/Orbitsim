@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple, TextIO
+from typing import Literal, NamedTuple, TextIO, cast
 
 import numpy as np
 import numpy.typing as npt
 
+from orbitsim import __version__
 from orbitsim.constants import Scenario
 from orbitsim.initial_conditions import (
     InitialCondition,
@@ -20,7 +23,7 @@ from orbitsim.initial_conditions import (
     escape_k_threshold,
     make_initial_condition,
 )
-from orbitsim.integrators import IntegratorName
+from orbitsim.integrators import INTEGRATORS, IntegratorName, get_integrator
 from orbitsim.io import (
     DERIVED_SUBDIR,
     METADATA_FILENAME,
@@ -29,6 +32,7 @@ from orbitsim.io import (
     SearchKind,
     TerminationReason,
     format_k_token,
+    get_git_provenance,
     list_runs,
     read_run,
     read_search_results,
@@ -46,6 +50,10 @@ CIRCULAR_TOL: float = 1e-2
 E2B_CONIC_TARGET: float = 1e-3
 E2B_OSCULATING_TARGET: float = 1e-3
 E3A_RESIDUAL_TARGET: float = 1e-3
+CONVERGENCE_UPPER_ERR_LIMIT: float = 1e-1
+CONVERGENCE_ROUND_OFF_FLOOR: float = 1e-11
+CONVERGENCE_MIN_POINTS: int = 3
+CONVERGENCE_ORDER_TOL: float = 0.15
 KEPLER2_SECTOR_COUNT: int = 12
 _E2B_SOURCE_EXPERIMENTS: tuple[str, ...] = ("e2b", "e1a", "e3a")
 
@@ -57,7 +65,10 @@ F5_FILENAME: str = "F5.csv"
 F6_FILENAME: str = "F6.csv"
 F7_FILENAME: str = "F7.csv"
 F8_FILENAME: str = "F8.csv"
+F9_FILENAME: str = "F9.csv"
 F10_FILENAME: str = "F10.csv"
+SUMMARY_JSON_FILENAME: str = "summary.json"
+SUMMARY_MD_FILENAME: str = "summary.md"
 
 F1_COLUMNS: tuple[str, ...] = (
     "run_id",
@@ -299,6 +310,43 @@ F8_COLUMNS: tuple[str, ...] = (
     "n_iterations",
     "n_evaluations",
     "run_id",
+    "git_commit",
+)
+
+F9_COLUMNS: tuple[str, ...] = (
+    "experiment",
+    "orbit_type",
+    "run_id",
+    "scenario",
+    "k",
+    "integrator",
+    "expected_order",
+    "N",
+    "dt_s",
+    "dt_over_T_ref",
+    "t_end_s",
+    "t_stop_s",
+    "termination_reason",
+    "a_abs_m",
+    "e_glob",
+    "log10_dt_s",
+    "log10_e_glob",
+    "max_pos_err_over_a",
+    "max_abs_rel_eps_err",
+    "included_in_fit",
+    "exclusion_reason",
+    "fit_status",
+    "n_points_total",
+    "n_points_used",
+    "n_points_excluded",
+    "p_observed",
+    "sigma_p",
+    "fit_intercept",
+    "sigma_intercept",
+    "within_order_tol",
+    "p_max_pos",
+    "sigma_p_max_pos",
+    "calibration_note",
     "git_commit",
 )
 
@@ -712,6 +760,130 @@ class E3bAnalysisResult:
         return (self.derived_csv,)
 
 
+ConvergenceExclusionReason = Literal[
+    "",
+    "early_termination",
+    "non_asymptotic",
+    "round_off_floor",
+]
+ConvergenceStatus = Literal["ok", "tidak cukup"]
+
+
+@dataclass(frozen=True, slots=True)
+class ConvergencePointFilter:
+    """Status penyertaan atau pengecualian satu titik (dt, e_glob) pada regresi orde."""
+
+    dt_s: float
+    e_glob: float
+    termination_reason: TerminationReason
+    included_in_fit: bool
+    exclusion_reason: ConvergenceExclusionReason
+
+
+@dataclass(frozen=True, slots=True)
+class ConvergenceFitResult:
+    """Hasil regresi orde teramati p beserta catatan pengecualian titik otomatis."""
+
+    status: ConvergenceStatus
+    expected_order: int | None
+    n_total: int
+    n_used: int
+    n_excluded: int
+    p: float | None
+    sigma_p: float | None
+    intercept: float | None
+    sigma_intercept: float | None
+    within_order_tol: bool | None
+    points: tuple[ConvergencePointFilter, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConvergencePoint:
+    """Satu titik uji konvergensi (experiment, integrator, N) untuk data turunan F9."""
+
+    experiment: str
+    orbit_type: OrbitClass
+    run_id: str
+    scenario: str
+    k: float
+    integrator: IntegratorName
+    expected_order: int
+    N: int
+    dt_s: float
+    dt_over_T_ref: float
+    t_end_s: float
+    t_stop_s: float
+    termination_reason: TerminationReason
+    a_abs_m: float
+    e_glob: float
+    log10_dt_s: float
+    log10_e_glob: float | None
+    max_pos_err_over_a: float
+    max_abs_rel_eps_err: float
+    included_in_fit: bool
+    exclusion_reason: ConvergenceExclusionReason
+    git_commit: str
+
+
+@dataclass(frozen=True, slots=True)
+class ConvergenceIntegratorSummary:
+    """Ringkasan regresi orde teramati p untuk satu (experiment, integrator) di F9."""
+
+    experiment: str
+    orbit_type: OrbitClass
+    scenario: str
+    k: float
+    integrator: IntegratorName
+    expected_order: int
+    fit_status: ConvergenceStatus
+    n_points_total: int
+    n_points_used: int
+    n_points_excluded: int
+    p_observed: float | None
+    sigma_p: float | None
+    fit_intercept: float | None
+    sigma_intercept: float | None
+    within_order_tol: bool | None
+    p_max_pos: float | None
+    sigma_p_max_pos: float | None
+    calibration_note: str
+    points: tuple[ConvergencePoint, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ConvergenceAnalysisResult:
+    """Keluaran analisis uji konvergensi E3c atau E3d beserta path data turunan F9.csv."""
+
+    experiment: str
+    derived_csv: Path
+    points: tuple[ConvergencePoint, ...]
+    integrators: tuple[ConvergenceIntegratorSummary, ...]
+
+    def by_integrator(self) -> dict[IntegratorName, ConvergenceIntegratorSummary]:
+        """Petakan ringkasan regresi konvergensi berdasarkan nama id integrator."""
+        return {item.integrator: item for item in self.integrators}
+
+    @property
+    def derived_files(self) -> tuple[Path, ...]:
+        """Daftar berkas data turunan yang dihasilkan."""
+        return (self.derived_csv,)
+
+
+@dataclass(frozen=True, slots=True)
+class SummaryAnalysisResult:
+    """Keluaran ringkasan terpadu (summary.json dan summary.md) dari data turunan E1-E3."""
+
+    experiment: str
+    summary_json: Path
+    summary_md: Path
+    payload: Mapping[str, object]
+
+    @property
+    def derived_files(self) -> tuple[Path, ...]:
+        """Daftar berkas ringkasan yang dihasilkan."""
+        return (self.summary_json, self.summary_md)
+
+
 AnalysisResult = (
     E1aAnalysisResult
     | E1bAnalysisResult
@@ -721,6 +893,8 @@ AnalysisResult = (
     | E2dAnalysisResult
     | E3aAnalysisResult
     | E3bAnalysisResult
+    | ConvergenceAnalysisResult
+    | SummaryAnalysisResult
 )
 
 
@@ -1808,6 +1982,122 @@ def fixed_slope_intercept_with_stderr(
     return b, sigma_b
 
 
+def fit_convergence_order(
+    dt_s: npt.NDArray[np.float64] | Sequence[float],
+    e_glob: npt.NDArray[np.float64] | Sequence[float],
+    *,
+    termination_reasons: Sequence[TerminationReason] | None = None,
+    expected_order: int | None = None,
+    upper_limit: float = CONVERGENCE_UPPER_ERR_LIMIT,
+    round_off_floor: float = CONVERGENCE_ROUND_OFF_FLOOR,
+    min_points: int = CONVERGENCE_MIN_POINTS,
+    order_tol: float = CONVERGENCE_ORDER_TOL,
+) -> ConvergenceFitResult:
+    """Regresi orde teramati p dari log10(e_glob) vs log10(dt) dengan pengecualian otomatis."""
+    dt_arr = np.asarray(dt_s, dtype=np.float64)
+    e_arr = np.asarray(e_glob, dtype=np.float64)
+    if dt_arr.ndim != 1 or e_arr.ndim != 1 or dt_arr.shape != e_arr.shape or dt_arr.size < 1:
+        raise ValueError("Array dt_s dan e_glob harus 1D, sama panjang, dan berjumlah >= 1.")
+    if not bool(np.all(np.isfinite(dt_arr) & (dt_arr > 0.0))):
+        raise ValueError("Semua nilai dt_s harus positif dan berhingga.")
+
+    if not (math.isfinite(upper_limit) and upper_limit > 0.0):
+        raise ValueError(f"upper_limit harus positif berhingga, diterima {upper_limit!r}.")
+    if not (math.isfinite(round_off_floor) and 0.0 <= round_off_floor < upper_limit):
+        raise ValueError(
+            f"round_off_floor harus memenuhi 0 <= floor < upper_limit, diterima {round_off_floor!r}."
+        )
+    if isinstance(min_points, bool) or min_points < 3:
+        raise ValueError(f"min_points harus bilangan bulat >= 3, diterima {min_points!r}.")
+    if not (math.isfinite(order_tol) and order_tol > 0.0):
+        raise ValueError(f"order_tol harus positif berhingga, diterima {order_tol!r}.")
+    if expected_order is not None and (isinstance(expected_order, bool) or expected_order < 1):
+        raise ValueError(f"expected_order harus bilangan bulat >= 1, diterima {expected_order!r}.")
+
+    terms: tuple[TerminationReason, ...]
+    if termination_reasons is None:
+        terms = tuple("t_end" for _ in range(dt_arr.size))
+    else:
+        if len(termination_reasons) != dt_arr.size:
+            raise ValueError(
+                "Panjang termination_reasons harus sama dengan dt_s dan e_glob "
+                f"({len(termination_reasons)} != {dt_arr.size})."
+            )
+        terms = tuple(termination_reasons)
+
+    points: list[ConvergencePointFilter] = []
+    used_dts: list[float] = []
+    used_errs: list[float] = []
+
+    for idx in range(dt_arr.size):
+        dt_val = float(dt_arr[idx])
+        err_val = float(e_arr[idx])
+        term = terms[idx]
+
+        if term != "t_end":
+            included = False
+            reason: ConvergenceExclusionReason = "early_termination"
+        elif not math.isfinite(err_val) or err_val > upper_limit:
+            included = False
+            reason = "non_asymptotic"
+        elif err_val < round_off_floor:
+            included = False
+            reason = "round_off_floor"
+        else:
+            included = True
+            reason = ""
+            used_dts.append(dt_val)
+            used_errs.append(err_val)
+
+        points.append(
+            ConvergencePointFilter(
+                dt_s=dt_val,
+                e_glob=err_val,
+                termination_reason=term,
+                included_in_fit=included,
+                exclusion_reason=reason,
+            )
+        )
+
+    n_total = len(points)
+    n_used = len(used_dts)
+    n_excluded = n_total - n_used
+
+    log_dt = np.log10(np.asarray(used_dts, dtype=np.float64)) if n_used >= min_points else np.empty(0)
+    if n_used < min_points or float(np.ptp(log_dt)) <= 0.0:
+        return ConvergenceFitResult(
+            status="tidak cukup",
+            expected_order=expected_order,
+            n_total=n_total,
+            n_used=n_used,
+            n_excluded=n_excluded,
+            p=None,
+            sigma_p=None,
+            intercept=None,
+            sigma_intercept=None,
+            within_order_tol=None,
+            points=tuple(points),
+        )
+
+    log_e = np.log10(np.asarray(used_errs, dtype=np.float64))
+    p, sigma_p, intercept, sigma_intercept = linear_regression_with_stderr(log_dt, log_e)
+    within_tol = None if expected_order is None else (abs(p - expected_order) <= order_tol)
+
+    return ConvergenceFitResult(
+        status="ok",
+        expected_order=expected_order,
+        n_total=n_total,
+        n_used=n_used,
+        n_excluded=n_excluded,
+        p=p,
+        sigma_p=sigma_p,
+        intercept=intercept,
+        sigma_intercept=sigma_intercept,
+        within_order_tol=within_tol,
+        points=tuple(points),
+    )
+
+
 def analyze_e2d(*, data_dir: Path | str = Path("data")) -> E2dAnalysisResult:
     """Analisis Hukum Kepler III (E2d) dari data mentah dan tulis data turunan F6.csv."""
     root = Path(data_dir)
@@ -2509,6 +2799,1271 @@ def analyze_e3b(*, data_dir: Path | str = Path("data")) -> E3bAnalysisResult:
     )
 
 
+def _convergence_calibration_note(
+    integrator: IntegratorName,
+    orbit_type: OrbitClass,
+    expected_order: int,
+    fit: ConvergenceFitResult,
+    max_pos_fit: ConvergenceFitResult,
+) -> str:
+    if fit.status == "tidak cukup":
+        return "titik regresi < 3 setelah pengecualian otomatis (e_glob > 1e-1 / < 1e-11 / henti dini)"
+    if fit.within_order_tol is False:
+        if (
+            integrator == "euler_cromer"
+            and orbit_type == "elliptic"
+            and max_pos_fit.p is not None
+            and abs(max_pos_fit.p - 1.0) <= CONVERGENCE_ORDER_TOL
+        ):
+            return (
+                "superkonvergensi titik akhir 1 T_orbit dari apsis (konjugasi Verlet); "
+                "p_max_pos sepanjang orbit sesuai orde 1"
+            )
+        if fit.p is not None and fit.p > expected_order + CONVERGENCE_ORDER_TOL:
+            return "titik N kecil pra-asimtotik menaikkan kemiringan regresi di atas orde teoretis + 0.15"
+        return "orde teramati melampaui toleransi +-0.15 dari orde teoretis"
+    return ""
+
+
+@dataclass(frozen=True, slots=True)
+class _ConvergenceRunMetric:
+    """Metrik terukur per run sebelum regresi orde konvergensi."""
+
+    run: RawRun
+    e_glob: float
+    max_pos_err_over_a: float
+    max_abs_rel_eps_err: float
+    a_abs: float
+    orbit_class: OrbitClass
+
+
+def _compute_convergence_experiment(
+    root: Path,
+    experiment: str,
+) -> tuple[list[ConvergencePoint], list[ConvergenceIntegratorSummary]]:
+    raw_runs = _load_experiment_runs(root, experiment)
+    raw_runs.sort(
+        key=lambda r: (
+            _INTEGRATOR_ORDER.get(r.metadata.integrator, 99),
+            r.metadata.N,
+        )
+    )
+
+    grouped: dict[IntegratorName, list[_ConvergenceRunMetric]] = {}
+    for run in raw_runs:
+        meta = run.metadata
+        ic = _make_ic_from_meta(meta)
+        if not math.isfinite(ic.a) or ic.a == 0.0:
+            raise ValueError(
+                f"Uji konvergensi {experiment!r} memerlukan setengah sumbu panjang |a| berhingga, "
+                f"diterima a={ic.a!r} pada run {meta.run_id!r}."
+            )
+        a_abs = abs(ic.a)
+        _, _, pos_err_arr = _compute_position_error_over_a(run, ic)
+        e_glob = float(pos_err_arr[-1])
+        max_pos_err_over_a = float(np.max(pos_err_arr))
+        series = _compute_conservation_series(run)
+        max_abs_rel_eps_err = float(np.max(np.abs(series.rel_eps)))
+        grouped.setdefault(meta.integrator, []).append(
+            _ConvergenceRunMetric(
+                run=run,
+                e_glob=e_glob,
+                max_pos_err_over_a=max_pos_err_over_a,
+                max_abs_rel_eps_err=max_abs_rel_eps_err,
+                a_abs=a_abs,
+                orbit_class=ic.orbit_class,
+            )
+        )
+
+    all_points: list[ConvergencePoint] = []
+    summaries: list[ConvergenceIntegratorSummary] = []
+
+    for integ, entries in sorted(
+        grouped.items(),
+        key=lambda item: _INTEGRATOR_ORDER.get(item[0], 99),
+    ):
+        entries.sort(key=lambda item: item.run.metadata.N)
+        scenarios_in_group = {item.run.metadata.scenario for item in entries}
+        ks_in_group = {format_k_token(item.run.metadata.k) for item in entries}
+        if len(scenarios_in_group) > 1 or len(ks_in_group) > 1:
+            raise ValueError(
+                f"Eksperimen konvergensi {experiment!r} untuk integrator {integ!r} "
+                "tidak boleh mencampur skenario atau nilai k."
+            )
+
+        first_meta = entries[0].run.metadata
+        orbit_type = entries[0].orbit_class
+        expected_order = get_integrator(integ).order
+
+        dt_vals = [item.run.metadata.dt_s for item in entries]
+        e_glob_vals = [item.e_glob for item in entries]
+        max_pos_vals = [item.max_pos_err_over_a for item in entries]
+        terms = tuple(item.run.metadata.termination_reason for item in entries)
+
+        fit = fit_convergence_order(
+            dt_vals,
+            e_glob_vals,
+            termination_reasons=terms,
+            expected_order=expected_order,
+        )
+        max_pos_fit = fit_convergence_order(
+            dt_vals,
+            max_pos_vals,
+            termination_reasons=terms,
+            expected_order=expected_order,
+        )
+        calibration_note = _convergence_calibration_note(
+            integ,
+            orbit_type,
+            expected_order,
+            fit,
+            max_pos_fit,
+        )
+
+        integ_points: list[ConvergencePoint] = []
+        for entry, pt_filter in zip(entries, fit.points, strict=True):
+            meta = entry.run.metadata
+            e_glob = entry.e_glob
+            log10_e_glob = (
+                math.log10(e_glob) if (math.isfinite(e_glob) and e_glob > 0.0) else None
+            )
+            pt = ConvergencePoint(
+                experiment=experiment,
+                orbit_type=entry.orbit_class,
+                run_id=meta.run_id,
+                scenario=meta.scenario,
+                k=meta.k,
+                integrator=integ,
+                expected_order=expected_order,
+                N=meta.N,
+                dt_s=meta.dt_s,
+                dt_over_T_ref=meta.dt_s / meta.analytic.T_ref,
+                t_end_s=meta.t_end_s,
+                t_stop_s=meta.t_stop_s,
+                termination_reason=meta.termination_reason,
+                a_abs_m=entry.a_abs,
+                e_glob=e_glob,
+                log10_dt_s=math.log10(meta.dt_s),
+                log10_e_glob=log10_e_glob,
+                max_pos_err_over_a=entry.max_pos_err_over_a,
+                max_abs_rel_eps_err=entry.max_abs_rel_eps_err,
+                included_in_fit=pt_filter.included_in_fit,
+                exclusion_reason=pt_filter.exclusion_reason,
+                git_commit=meta.git_commit,
+            )
+            integ_points.append(pt)
+            all_points.append(pt)
+
+        summaries.append(
+            ConvergenceIntegratorSummary(
+                experiment=experiment,
+                orbit_type=orbit_type,
+                scenario=first_meta.scenario,
+                k=first_meta.k,
+                integrator=integ,
+                expected_order=expected_order,
+                fit_status=fit.status,
+                n_points_total=fit.n_total,
+                n_points_used=fit.n_used,
+                n_points_excluded=fit.n_excluded,
+                p_observed=fit.p,
+                sigma_p=fit.sigma_p,
+                fit_intercept=fit.intercept,
+                sigma_intercept=fit.sigma_intercept,
+                within_order_tol=fit.within_order_tol,
+                p_max_pos=max_pos_fit.p,
+                sigma_p_max_pos=max_pos_fit.sigma_p,
+                calibration_note=calibration_note,
+                points=tuple(integ_points),
+            )
+        )
+
+    return all_points, summaries
+
+
+def _write_f9_csv(
+    out_csv: Path,
+    sections: Sequence[tuple[list[ConvergencePoint], list[ConvergenceIntegratorSummary]]],
+) -> Path:
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    with out_csv.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh, lineterminator="\n")
+        writer.writerow(F9_COLUMNS)
+        for pts, summaries in sections:
+            summary_by_int = {s.integrator: s for s in summaries}
+            for pt in pts:
+                s = summary_by_int[pt.integrator]
+                writer.writerow(
+                    (
+                        pt.experiment,
+                        pt.orbit_type,
+                        pt.run_id,
+                        pt.scenario,
+                        _fmt_float(pt.k),
+                        pt.integrator,
+                        str(pt.expected_order),
+                        str(pt.N),
+                        _fmt_float(pt.dt_s),
+                        _fmt_float(pt.dt_over_T_ref),
+                        _fmt_float(pt.t_end_s),
+                        _fmt_float(pt.t_stop_s),
+                        pt.termination_reason,
+                        _fmt_float(pt.a_abs_m),
+                        _fmt_float(pt.e_glob),
+                        _fmt_float(pt.log10_dt_s),
+                        _fmt_float(pt.log10_e_glob),
+                        _fmt_float(pt.max_pos_err_over_a),
+                        _fmt_float(pt.max_abs_rel_eps_err),
+                        _fmt_bool(pt.included_in_fit),
+                        pt.exclusion_reason,
+                        s.fit_status,
+                        str(s.n_points_total),
+                        str(s.n_points_used),
+                        str(s.n_points_excluded),
+                        _fmt_float(s.p_observed),
+                        _fmt_float(s.sigma_p),
+                        _fmt_float(s.fit_intercept),
+                        _fmt_float(s.sigma_intercept),
+                        "" if s.within_order_tol is None else _fmt_bool(s.within_order_tol),
+                        _fmt_float(s.p_max_pos),
+                        _fmt_float(s.sigma_p_max_pos),
+                        s.calibration_note,
+                        pt.git_commit,
+                    )
+                )
+    return out_csv
+
+
+def _analyze_convergence_target(
+    target: Literal["e3c", "e3d"],
+    *,
+    data_dir: Path | str = Path("data"),
+) -> ConvergenceAnalysisResult:
+    root = Path(data_dir)
+    computed: dict[
+        str,
+        tuple[list[ConvergencePoint], list[ConvergenceIntegratorSummary]],
+    ] = {target: _compute_convergence_experiment(root, target)}
+    other: Literal["e3c", "e3d"] = "e3d" if target == "e3c" else "e3c"
+    if list_runs(data_dir=root, experiment=other):
+        computed[other] = _compute_convergence_experiment(root, other)
+    sections = [computed[exp] for exp in ("e3c", "e3d") if exp in computed]
+    out_csv = _write_f9_csv(root / DERIVED_SUBDIR / F9_FILENAME, sections)
+    target_pts, target_sums = computed[target]
+    return ConvergenceAnalysisResult(
+        experiment=target,
+        derived_csv=out_csv,
+        points=tuple(target_pts),
+        integrators=tuple(target_sums),
+    )
+
+
+def analyze_e3c(*, data_dir: Path | str = Path("data")) -> ConvergenceAnalysisResult:
+    """Analisis konvergensi langkah waktu pada orbit elips (E3c) dan tulis F9.csv."""
+    return _analyze_convergence_target("e3c", data_dir=data_dir)
+
+
+def analyze_e3d(*, data_dir: Path | str = Path("data")) -> ConvergenceAnalysisResult:
+    """Analisis konvergensi langkah waktu pada lintasan hiperbola (E3d) dan tulis F9.csv."""
+    return _analyze_convergence_target("e3d", data_dir=data_dir)
+
+
+def _read_csv_dicts(path: Path) -> list[dict[str, str]]:
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if reader.fieldnames is None:
+            raise ValueError(f"Berkas CSV turunan {path} tidak memiliki header.")
+        return list(reader)
+
+
+def _opt_float(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    val = float(text)
+    if not math.isfinite(val):
+        raise ValueError(f"Nilai float non-berhingga pada data turunan: {raw!r}.")
+    return val
+
+
+def _req_float(raw: str | None, field: str, source: Path) -> float:
+    val = _opt_float(raw)
+    if val is None:
+        raise ValueError(f"Field wajib {field!r} kosong pada {source}.")
+    return val
+
+
+def _opt_int(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    return int(text)
+
+
+def _req_int(raw: str | None, field: str, source: Path) -> int:
+    val = _opt_int(raw)
+    if val is None:
+        raise ValueError(f"Field wajib {field!r} kosong pada {source}.")
+    return val
+
+
+def _opt_bool(raw: str | None) -> bool | None:
+    if raw is None:
+        return None
+    text = raw.strip().lower()
+    if not text:
+        return None
+    if text == "true":
+        return True
+    if text == "false":
+        return False
+    raise ValueError(f"Nilai boolean tidak sah pada data turunan: {raw!r}.")
+
+
+def _integrator_sort_key(name: str) -> int:
+    if name in INTEGRATORS:
+        return _INTEGRATOR_ORDER.get(cast(IntegratorName, name), 99)
+    return 99
+
+
+def _integrator_label(name: str) -> str:
+    if name in INTEGRATORS:
+        return INTEGRATORS[name].label
+    return name
+
+
+def _unique_commits(rows: Sequence[Mapping[str, str]]) -> list[str]:
+    return sorted({row["git_commit"].strip() for row in rows if row.get("git_commit", "").strip()})
+
+
+def _unique_ordered(rows: Sequence[Mapping[str, str]], key: str) -> list[str]:
+    return list(
+        dict.fromkeys(row[key].strip() for row in rows if row.get(key, "").strip())
+    )
+
+
+def _summarize_f9_rows(
+    rows: list[dict[str, str]],
+    f9_path: Path,
+) -> tuple[dict[str, list[dict[str, object]]], dict[str, dict[str, object]]]:
+    convergence: dict[str, list[dict[str, object]]] = {"e3c": [], "e3d": []}
+    sources: dict[str, dict[str, object]] = {}
+
+    grouped: dict[tuple[str, str], list[dict[str, str]]] = {}
+    by_exp_rows: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        exp_id = row.get("experiment", "").strip()
+        integ = row.get("integrator", "").strip()
+        if not exp_id or not integ:
+            raise ValueError(f"Baris pada {f9_path} kehilangan 'experiment' atau 'integrator'.")
+        grouped.setdefault((exp_id, integ), []).append(row)
+        by_exp_rows.setdefault(exp_id, []).append(row)
+
+    for exp_id in ("e3c", "e3d"):
+        exp_rows = by_exp_rows.get(exp_id)
+        if not exp_rows:
+            continue
+        sources[exp_id] = {
+            "derived_file": F9_FILENAME,
+            "git_commits": _unique_commits(exp_rows),
+            "n_records": len(exp_rows),
+            "run_ids": _unique_ordered(exp_rows, "run_id"),
+        }
+        exp_entries: list[dict[str, object]] = []
+        exp_integrators = sorted(
+            {r["integrator"].strip() for r in exp_rows},
+            key=_integrator_sort_key,
+        )
+        for integ in exp_integrators:
+            grp = sorted(
+                grouped[(exp_id, integ)],
+                key=lambda r: _req_int(r.get("N"), "N", f9_path),
+            )
+            first_row = grp[0]
+            finest = grp[-1]
+            n_used_list: list[int] = []
+            excluded_list: list[dict[str, object]] = []
+            for pt in grp:
+                n_pt = _req_int(pt.get("N"), "N", f9_path)
+                inc = _opt_bool(pt.get("included_in_fit"))
+                if inc is True:
+                    n_used_list.append(n_pt)
+                else:
+                    excluded_list.append(
+                        {
+                            "N": n_pt,
+                            "reason": pt.get("exclusion_reason", ""),
+                            "e_glob": _opt_float(pt.get("e_glob")),
+                            "termination_reason": pt.get("termination_reason", ""),
+                        }
+                    )
+
+            exp_entries.append(
+                {
+                    "experiment": exp_id,
+                    "orbit_type": first_row.get("orbit_type", ""),
+                    "scenario": first_row.get("scenario", ""),
+                    "k": _req_float(first_row.get("k"), "k", f9_path),
+                    "integrator": integ,
+                    "label": _integrator_label(integ),
+                    "expected_order": _req_int(
+                        first_row.get("expected_order"), "expected_order", f9_path
+                    ),
+                    "fit_status": first_row.get("fit_status", ""),
+                    "p_observed": _opt_float(first_row.get("p_observed")),
+                    "sigma_p": _opt_float(first_row.get("sigma_p")),
+                    "fit_intercept": _opt_float(first_row.get("fit_intercept")),
+                    "sigma_intercept": _opt_float(first_row.get("sigma_intercept")),
+                    "within_order_tol": _opt_bool(first_row.get("within_order_tol")),
+                    "n_points_total": _req_int(
+                        first_row.get("n_points_total"), "n_points_total", f9_path
+                    ),
+                    "n_points_used": _req_int(
+                        first_row.get("n_points_used"), "n_points_used", f9_path
+                    ),
+                    "n_points_excluded": _req_int(
+                        first_row.get("n_points_excluded"), "n_points_excluded", f9_path
+                    ),
+                    "n_values_used": n_used_list,
+                    "excluded_points": excluded_list,
+                    "finest_N": _req_int(finest.get("N"), "N", f9_path),
+                    "e_glob_finest": _opt_float(finest.get("e_glob")),
+                    "max_abs_rel_eps_err_finest": _req_float(
+                        finest.get("max_abs_rel_eps_err"), "max_abs_rel_eps_err", f9_path
+                    ),
+                    "p_max_pos": _opt_float(first_row.get("p_max_pos")),
+                    "sigma_p_max_pos": _opt_float(first_row.get("sigma_p_max_pos")),
+                    "calibration_note": first_row.get("calibration_note", ""),
+                    "git_commits": _unique_commits(grp),
+                    "run_ids": _unique_ordered(grp, "run_id"),
+                }
+            )
+        convergence[exp_id] = exp_entries
+
+    return convergence, sources
+
+
+def _summarize_f3_rows(
+    rows: list[dict[str, str]],
+    f3_path: Path,
+    f10_rows: list[dict[str, str]] | None,
+) -> list[dict[str, object]]:
+    pos_by_run: dict[str, tuple[float | None, float | None]] = {}
+    if f10_rows:
+        for row in f10_rows:
+            rid = row.get("run_id", "").strip()
+            if rid and rid not in pos_by_run:
+                pos_by_run[rid] = (
+                    _opt_float(row.get("max_pos_err_over_a")),
+                    _opt_float(row.get("final_pos_err_over_a")),
+                )
+
+    by_run: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        rid = row.get("run_id", "").strip()
+        if not rid:
+            raise ValueError(f"Baris pada {f3_path} kehilangan 'run_id'.")
+        by_run.setdefault(rid, []).append(row)
+
+    out: list[dict[str, object]] = []
+    for rid, grp in by_run.items():
+        first_row = grp[0]
+        integ = first_row.get("integrator", "").strip()
+        t_orb = _opt_float(first_row.get("T_orbit_s"))
+        t_stop_s = _req_float(first_row.get("t_stop_s"), "t_stop_s", f3_path)
+        t_stop_orbits = None if (t_orb is None or t_orb <= 0.0) else t_stop_s / t_orb
+        first_10 = _opt_float(first_row.get("first_10_orbits_max_abs_rel_eps_err"))
+        last_10 = _opt_float(first_row.get("last_10_orbits_max_abs_rel_eps_err"))
+        ratio = (
+            None
+            if (first_10 is None or last_10 is None or first_10 <= 0.0)
+            else last_10 / first_10
+        )
+        max_pos_err, final_pos_err = pos_by_run.get(rid, (None, None))
+        out.append(
+            {
+                "run_id": rid,
+                "scenario": first_row.get("scenario", ""),
+                "k": _req_float(first_row.get("k"), "k", f3_path),
+                "integrator": integ,
+                "label": _integrator_label(integ),
+                "N": _req_int(first_row.get("N"), "N", f3_path),
+                "termination_reason": first_row.get("termination_reason", ""),
+                "t_stop_s": t_stop_s,
+                "t_stop_orbits": t_stop_orbits,
+                "escaped_at_s": _opt_float(first_row.get("escaped_at_s")),
+                "escaped_at_orbits": _opt_float(first_row.get("escaped_at_orbits")),
+                "annotation": first_row.get("annotation", ""),
+                "max_abs_rel_eps_err": _req_float(
+                    first_row.get("max_abs_rel_eps_err"), "max_abs_rel_eps_err", f3_path
+                ),
+                "max_abs_rel_h_err": _req_float(
+                    first_row.get("max_abs_rel_h_err"), "max_abs_rel_h_err", f3_path
+                ),
+                "first_10_orbits_max_abs_rel_eps_err": first_10,
+                "last_10_orbits_max_abs_rel_eps_err": last_10,
+                "last_to_first_10_ratio": ratio,
+                "abs_rel_eps_drift_slope_per_orbit": _opt_float(
+                    first_row.get("abs_rel_eps_drift_slope_per_orbit")
+                ),
+                "max_pos_err_over_a": max_pos_err,
+                "final_pos_err_over_a": final_pos_err,
+                "git_commit": first_row.get("git_commit", "").strip(),
+            }
+        )
+
+    out.sort(
+        key=lambda item: (
+            str(item["scenario"]),
+            _integrator_sort_key(str(item["integrator"])),
+            cast(int, item["N"]),
+        )
+    )
+    return out
+
+
+def _summarize_f6_rows(rows: list[dict[str, str]], f6_path: Path) -> list[dict[str, object]]:
+    by_scen: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        scen = row.get("scenario", "").strip()
+        if not scen:
+            raise ValueError(f"Baris pada {f6_path} kehilangan 'scenario'.")
+        by_scen.setdefault(scen, []).append(row)
+
+    scenario_order = {"sun_earth": 0, "earth_leo": 1}
+    sorted_scenarios = sorted(
+        by_scen.keys(),
+        key=lambda s: (scenario_order.get(s, 99), s),
+    )
+
+    out: list[dict[str, object]] = []
+    for scen in sorted_scenarios:
+        grp = by_scen[scen]
+        first_row = grp[0]
+        slope = _req_float(first_row.get("slope"), "slope", f6_path)
+        sigma_slope = _req_float(first_row.get("sigma_slope"), "sigma_slope", f6_path)
+        run_ids = list(
+            dict.fromkeys(
+                rid
+                for row in grp
+                for rid in (row.get("run_id_low", "").strip(), row.get("run_id_high", "").strip())
+                if rid
+            )
+        )
+        out.append(
+            {
+                "scenario": scen,
+                "integrator": first_row.get("integrator", "").strip(),
+                "n_points": len(grp),
+                "N_low": _req_int(first_row.get("N_low"), "N_low", f6_path),
+                "N_high": _req_int(first_row.get("N_high"), "N_high", f6_path),
+                "slope": slope,
+                "sigma_slope": sigma_slope,
+                "slope_within_3sigma": abs(slope - 1.5) <= 3.0 * sigma_slope,
+                "intercept": _req_float(first_row.get("intercept"), "intercept", f6_path),
+                "sigma_intercept": _req_float(
+                    first_row.get("sigma_intercept"), "sigma_intercept", f6_path
+                ),
+                "b_fixed_slope": _req_float(
+                    first_row.get("b_fixed_slope"), "b_fixed_slope", f6_path
+                ),
+                "sigma_b_fixed_slope": _req_float(
+                    first_row.get("sigma_b_fixed_slope"), "sigma_b_fixed_slope", f6_path
+                ),
+                "GM_ref": _req_float(first_row.get("GM_ref"), "GM_ref", f6_path),
+                "GM_measured": _req_float(first_row.get("GM_measured"), "GM_measured", f6_path),
+                "sigma_GM": _req_float(first_row.get("sigma_GM"), "sigma_GM", f6_path),
+                "GM_rel_err": _req_float(first_row.get("GM_rel_err"), "GM_rel_err", f6_path),
+                "unit_GM": "m^3 s^-2",
+                "run_ids": run_ids,
+                "git_commits": _unique_commits(grp),
+            }
+        )
+    return out
+
+
+def _summarize_f8_rows(rows: list[dict[str, str]], f8_path: Path) -> dict[str, list[dict[str, object]]]:
+    search_rows = [row for row in rows if row.get("row_type", "").strip() == "search"]
+    by_sub: dict[str, list[dict[str, object]]] = {}
+
+    for row in search_rows:
+        sub = row.get("sub_experiment", "").strip()
+        if not sub:
+            raise ValueError(f"Baris pencarian pada {f8_path} kehilangan 'sub_experiment'.")
+        entry: dict[str, object] = {
+            "sub_experiment": sub,
+            "kind": row.get("kind", "").strip(),
+            "scenario": row.get("scenario", "").strip(),
+            "integrator": row.get("integrator", "").strip(),
+            "N": _req_int(row.get("N"), "N", f8_path),
+            "r_max_factor": _req_float(row.get("r_max_factor"), "r_max_factor", f8_path),
+            "r_max_m": _req_float(row.get("r_max_m"), "r_max_m", f8_path),
+            "k_true": _req_float(row.get("k_true"), "k_true", f8_path),
+            "k_analytic": _req_float(row.get("k_analytic"), "k_analytic", f8_path),
+            "k_num": _req_float(row.get("k_num"), "k_num", f8_path),
+            "u_richardson": _opt_float(row.get("u_richardson")),
+            "richardson_pair_N": _opt_int(row.get("richardson_pair_N")),
+            "criteria_bias": _req_float(row.get("criteria_bias"), "criteria_bias", f8_path),
+            "abs_criteria_bias": _req_float(
+                row.get("abs_criteria_bias"), "abs_criteria_bias", f8_path
+            ),
+            "numerical_error": _req_float(row.get("numerical_error"), "numerical_error", f8_path),
+            "abs_numerical_error": _req_float(
+                row.get("abs_numerical_error"), "abs_numerical_error", f8_path
+            ),
+            "total_error": _req_float(row.get("total_error"), "total_error", f8_path),
+            "abs_total_error": _req_float(
+                row.get("abs_total_error"), "abs_total_error", f8_path
+            ),
+            "objective_value": _opt_float(row.get("objective_value")),
+            "k_found_termination": row.get("k_found_termination", "").strip(),
+            "run_id": row.get("run_id", "").strip(),
+            "git_commit": row.get("git_commit", "").strip(),
+        }
+        by_sub.setdefault(sub, []).append(entry)
+
+    for items in by_sub.values():
+        items.sort(
+            key=lambda item: (
+                str(item["scenario"]),
+                _integrator_sort_key(str(item["integrator"])),
+                cast(float, item["r_max_factor"]),
+                cast(int, item["N"]),
+            )
+        )
+
+    ordered: dict[str, list[dict[str, object]]] = {}
+    for key in ("e3b_1", "e3b_2", "e3b_3"):
+        if key in by_sub:
+            ordered[key] = by_sub[key]
+    return ordered
+
+
+def _summarize_validation_overview(
+    derived_dir: Path,
+    sources: dict[str, dict[str, object]],
+    all_commits: set[str],
+) -> dict[str, object]:
+    overview: dict[str, object] = {}
+
+    f1_path = derived_dir / F1_FILENAME
+    if f1_path.is_file():
+        f1_rows = _read_csv_dicts(f1_path)
+        by_run_f1: dict[str, list[dict[str, str]]] = {}
+        for r in f1_rows:
+            by_run_f1.setdefault(r["run_id"], []).append(r)
+        all_commits.update(_unique_commits(f1_rows))
+        run_ids_f1 = list(by_run_f1.keys())
+        sources["e1a"] = {
+            "derived_file": F1_FILENAME,
+            "git_commits": _unique_commits(f1_rows),
+            "n_records": len(run_ids_f1),
+            "run_ids": run_ids_f1,
+        }
+        n_match = 0
+        closures: list[float] = []
+        collisions: list[str] = []
+        parabolic_runs: list[str] = []
+        for rid, grp in by_run_f1.items():
+            first_row = grp[0]
+            if first_row.get("orbit_class_analytic") == first_row.get("orbit_class_numeric"):
+                n_match += 1
+            if first_row.get("termination_reason") == "collision":
+                collisions.append(rid)
+            if first_row.get("orbit_class_analytic") == "parabolic":
+                parabolic_runs.append(rid)
+            c_err = _opt_float(first_row.get("closure_err_over_r0"))
+            if c_err is not None:
+                closures.append(c_err)
+        overview["e1a"] = {
+            "n_runs": len(run_ids_f1),
+            "n_classification_matches": n_match,
+            "max_closure_err_over_r0": max(closures) if closures else None,
+            "collision_runs": collisions,
+            "parabolic_runs": parabolic_runs,
+        }
+
+    f2_path = derived_dir / F2_FILENAME
+    if f2_path.is_file():
+        f2_rows = _read_csv_dicts(f2_path)
+        by_run_f2: dict[str, list[dict[str, str]]] = {}
+        for r in f2_rows:
+            by_run_f2.setdefault(r["run_id"], []).append(r)
+        all_commits.update(_unique_commits(f2_rows))
+        run_ids_f2 = list(by_run_f2.keys())
+        sources["e1b"] = {
+            "derived_file": F2_FILENAME,
+            "git_commits": _unique_commits(f2_rows),
+            "n_records": len(run_ids_f2),
+            "run_ids": run_ids_f2,
+        }
+        e1b_entries: list[dict[str, object]] = []
+        for rid, grp in by_run_f2.items():
+            first_row = grp[0]
+            rel_eps_vals = [_req_float(r.get("rel_eps_err"), "rel_eps_err", f2_path) for r in grp]
+            pos_vals = [_req_float(r.get("pos_err_over_a"), "pos_err_over_a", f2_path) for r in grp]
+            e1b_entries.append(
+                {
+                    "run_id": rid,
+                    "integrator": first_row.get("integrator", "").strip(),
+                    "final_rel_eps_err": rel_eps_vals[-1],
+                    "max_abs_rel_eps_err": max(abs(v) for v in rel_eps_vals),
+                    "max_pos_err_over_a": max(pos_vals),
+                }
+            )
+        e1b_entries.sort(key=lambda item: _integrator_sort_key(str(item["integrator"])))
+        overview["e1b"] = {"n_runs": len(e1b_entries), "integrators": e1b_entries}
+
+    f4_path = derived_dir / F4_FILENAME
+    if f4_path.is_file():
+        f4_rows = _read_csv_dicts(f4_path)
+        by_run_f4: dict[str, dict[str, str]] = {}
+        for r in f4_rows:
+            by_run_f4.setdefault(r["run_id"], r)
+        all_commits.update(_unique_commits(f4_rows))
+        run_ids_f4 = list(by_run_f4.keys())
+        sources["e2b"] = {
+            "derived_file": F4_FILENAME,
+            "git_commits": _unique_commits(f4_rows),
+            "n_records": len(run_ids_f4),
+            "run_ids": run_ids_f4,
+        }
+        conic_vals = [
+            _req_float(r.get("max_abs_conic_residual_over_p"), "max_abs_conic_residual_over_p", f4_path)
+            for r in by_run_f4.values()
+        ]
+        conic_osc_vals = [
+            _req_float(
+                r.get("max_abs_conic_residual_osc_omega_over_p"),
+                "max_abs_conic_residual_osc_omega_over_p",
+                f4_path,
+            )
+            for r in by_run_f4.values()
+        ]
+        notes_f4 = sorted(
+            {
+                f"{rid}: {r['calibration_note']}"
+                for rid, r in by_run_f4.items()
+                if r.get("calibration_note", "").strip()
+            }
+        )
+        overview["e2b"] = {
+            "n_runs": len(run_ids_f4),
+            "n_meets_target_conic": sum(
+                1 for r in by_run_f4.values() if _opt_bool(r.get("meets_target_conic")) is True
+            ),
+            "n_meets_target_osculating": sum(
+                1 for r in by_run_f4.values() if _opt_bool(r.get("meets_target_osculating")) is True
+            ),
+            "max_abs_conic_residual_over_p": max(conic_vals),
+            "max_abs_conic_residual_osc_omega_over_p": max(conic_osc_vals),
+            "calibration_notes": notes_f4,
+        }
+
+    f5_path = derived_dir / F5_FILENAME
+    if f5_path.is_file():
+        f5_rows = _read_csv_dicts(f5_path)
+        all_commits.update(_unique_commits(f5_rows))
+        step_by_run: dict[str, dict[str, str]] = {}
+        sector_rows: list[dict[str, str]] = []
+        for r in f5_rows:
+            rt = r.get("row_type", "").strip()
+            if rt == "step":
+                step_by_run.setdefault(r["run_id"], r)
+            elif rt == "sector":
+                sector_rows.append(r)
+        run_ids_f5 = list(step_by_run.keys())
+        sources["e2c"] = {
+            "derived_file": F5_FILENAME,
+            "git_commits": _unique_commits(f5_rows),
+            "n_records": len(run_ids_f5),
+            "run_ids": run_ids_f5,
+        }
+        e2c_entries = [
+            {
+                "run_id": rid,
+                "integrator": r.get("integrator", "").strip(),
+                "max_abs_rel_dA_dt_err": _req_float(
+                    r.get("max_abs_rel_dA_dt_err"), "max_abs_rel_dA_dt_err", f5_path
+                ),
+            }
+            for rid, r in step_by_run.items()
+        ]
+        e2c_entries.sort(key=lambda item: _integrator_sort_key(str(item["integrator"])))
+        sector_errs = [
+            abs(_req_float(r.get("sector_area_rel_err"), "sector_area_rel_err", f5_path))
+            for r in sector_rows
+        ]
+        overview["e2c"] = {
+            "n_runs": len(e2c_entries),
+            "n_sectors": len(sector_rows),
+            "max_abs_sector_area_rel_err": max(sector_errs) if sector_errs else None,
+            "integrators": e2c_entries,
+        }
+
+    f7_path = derived_dir / F7_FILENAME
+    if f7_path.is_file():
+        f7_rows = _read_csv_dicts(f7_path)
+        sim_rows = [r for r in f7_rows if r.get("row_type", "").strip() == "simulation"]
+        all_commits.update(_unique_commits(f7_rows))
+        run_ids_f7 = [r["run_id"] for r in sim_rows if r.get("run_id")]
+        sources["e3a"] = {
+            "derived_file": F7_FILENAME,
+            "git_commits": _unique_commits(f7_rows),
+            "n_records": len(sim_rows),
+            "run_ids": run_ids_f7,
+        }
+        sqrt2 = math.sqrt(2.0)
+        sub_par = [
+            _req_float(r.get("eps_sim_J_kg"), "eps_sim_J_kg", f7_path)
+            for r in sim_rows
+            if _req_float(r.get("k"), "k", f7_path) < sqrt2 - 1e-12
+        ]
+        sup_par = [
+            _req_float(r.get("eps_sim_J_kg"), "eps_sim_J_kg", f7_path)
+            for r in sim_rows
+            if _req_float(r.get("k"), "k", f7_path) > sqrt2 + 1e-12
+        ]
+        eps_sign_ok = (
+            bool(sub_par)
+            and bool(sup_par)
+            and all(v < 0.0 for v in sub_par)
+            and all(v > 0.0 for v in sup_par)
+        )
+        max_res = max(
+            _req_float(r.get("max_abs_rel_residual"), "max_abs_rel_residual", f7_path)
+            for r in sim_rows
+        )
+        overview["e3a"] = {
+            "n_runs": len(sim_rows),
+            "n_meets_target": sum(
+                1 for r in sim_rows if _opt_bool(r.get("meets_target")) is True
+            ),
+            "max_abs_rel_residual": max_res,
+            "eps_changes_sign_at_sqrt2": eps_sign_ok,
+        }
+
+    return overview
+
+
+def _md_sci(val: object, digits: int = 3) -> str:
+    if val is None:
+        return "—"
+    num = float(cast(float | int, val))
+    if num == 0.0:
+        return "0"
+    return f"{num:.{digits}e}"
+
+
+def _md_pm(val: object, err: object, *, val_fmt: str = ".4f", err_fmt: str = ".4f") -> str:
+    if val is None:
+        return "—"
+    v = float(cast(float | int, val))
+    if err is None:
+        return format(v, val_fmt)
+    u = float(cast(float | int, err))
+    return f"{format(v, val_fmt)} ± {format(u, err_fmt)}"
+
+
+def _format_metadata_traceability(exp_id: str, run_ids: Sequence[str]) -> str:
+    if exp_id == "e3b":
+        if not run_ids:
+            return "`runs/e3b__searches.json`"
+        if len(run_ids) <= 2:
+            joined = ", ".join(f"`{rid}`" for rid in run_ids)
+            return f"`runs/e3b__searches.json` ({joined})"
+        return f"`runs/e3b__searches.json` (`{run_ids[0]}` … `{run_ids[-1]}`, {len(run_ids)} run)"
+    if not run_ids:
+        return "—"
+    if len(run_ids) <= 2:
+        return ", ".join(f"`runs/{rid}/meta.json`" for rid in run_ids)
+    return f"`runs/{run_ids[0]}/meta.json` … `runs/{run_ids[-1]}/meta.json` ({len(run_ids)} berkas)"
+
+
+def _render_summary_markdown(
+    *,
+    orbitsim_version: str,
+    generated_at: str,
+    git_commit: str,
+    git_dirty: bool,
+    source_commits: list[str],
+    sources: dict[str, dict[str, object]],
+    convergence: dict[str, list[dict[str, object]]],
+    conservation_e2a: list[dict[str, object]],
+    kepler3_e2d: list[dict[str, object]],
+    e3b: dict[str, list[dict[str, object]]],
+    validation_overview: dict[str, object],
+) -> str:
+    lines: list[str] = [
+        "# Tabel Ringkasan Terpadu Hasil Simulasi Orbit (`orbitsim`)",
+        "",
+        f"- **Versi**: `{orbitsim_version}`",
+        f"- **Waktu pembuatan (UTC)**: `{generated_at}`",
+        f"- **Commit repositori saat ini**: `{git_commit}` (`dirty={git_dirty}`)",
+        f"- **Commit sumber data**: {', '.join(f'`{c}`' for c in source_commits) if source_commits else '—'}",
+        "- **Catatan ketidakpastian konstanta (PRD §6.3)**: ketidakpastian relatif `GM` acuan (~10⁻¹⁰) diabaikan.",
+        "",
+    ]
+
+    conv_rows = [*convergence.get("e3c", []), *convergence.get("e3d", [])]
+    if conv_rows:
+        lines.extend(
+            [
+                "## 1. Uji Konvergensi Langkah Waktu Δt (E3c & E3d)",
+                "",
+                "| Eksperimen | Lintasan | Integrator | Orde teoretis | Orde teramati `p ± σ_p` | Status | Titik dipakai | Titik dikecualikan (alasan) | `maks \\|δε\\|` (N terbesar) | Catatan |",
+                "|---|---|---|---:|---|---|---:|---|---:|---|",
+            ]
+        )
+        orbit_labels = {
+            "circular": "Orbit lingkaran",
+            "elliptic": "Orbit elips",
+            "parabolic": "Lintasan parabola",
+            "hyperbolic": "Lintasan hiperbola",
+        }
+        reason_labels = {
+            "non_asymptotic": "non-asimtotik (> 10⁻¹)",
+            "round_off_floor": "lantai round-off (< 10⁻¹¹)",
+            "early_termination": "henti dini",
+        }
+        for item in conv_rows:
+            exp_id = str(item["experiment"]).upper()
+            orbit_name = orbit_labels.get(str(item["orbit_type"]), str(item["orbit_type"]))
+            k_val = float(cast(float | int, item["k"]))
+            orbit_lbl = f"{orbit_name} (`k = {k_val:g}`)"
+            p_str = _md_pm(item["p_observed"], item["sigma_p"], val_fmt=".4f", err_fmt=".4f")
+            excl_pts = cast(list[dict[str, object]], item["excluded_points"])
+            excl_str = (
+                "; ".join(
+                    f"N={pt['N']} ({reason_labels.get(str(pt['reason']), str(pt['reason']))})"
+                    for pt in excl_pts
+                )
+                if excl_pts
+                else "—"
+            )
+            note = str(item["calibration_note"]) or "—"
+            lines.append(
+                f"| `{exp_id}` | {orbit_lbl} | {item['label']} (`{item['integrator']}`) | "
+                f"{item['expected_order']} | {p_str} | `{item['fit_status']}` | "
+                f"{item['n_points_used']}/{item['n_points_total']} | {excl_str} | "
+                f"{_md_sci(item['max_abs_rel_eps_err_finest'])} | {note} |"
+            )
+        lines.append("")
+
+    if conservation_e2a:
+        lines.extend(
+            [
+                "## 2. Kekekalan Energi Mekanik Spesifik dan Momentum Sudut Spesifik Jangka Panjang (E2a)",
+                "",
+                "| Integrator | Skenario | `N` | `maks \\|δε\\|` | `maks \\|δh\\|` | Rasio 10 `T_orbit` akhir/awal | Kemiringan drift `\\|δε\\|` (`orbit⁻¹`) | Status berhenti |",
+                "|---|---|---:|---:|---:|---:|---:|---|",
+            ]
+        )
+        for item in conservation_e2a:
+            status = str(item["termination_reason"])
+            if item["annotation"]:
+                status = f"`{status}` ({item['annotation']})"
+            else:
+                status = f"`{status}`"
+            ratio = (
+                f"{float(cast(float, item['last_to_first_10_ratio'])):.3f}"
+                if item["last_to_first_10_ratio"] is not None
+                else "—"
+            )
+            lines.append(
+                f"| {item['label']} (`{item['integrator']}`) | `{item['scenario']}` | {item['N']} | "
+                f"{_md_sci(item['max_abs_rel_eps_err'])} | {_md_sci(item['max_abs_rel_h_err'])} | "
+                f"{ratio} | {_md_sci(item['abs_rel_eps_drift_slope_per_orbit'])} | {status} |"
+            )
+        lines.append("")
+
+    if kepler3_e2d:
+        lines.extend(
+            [
+                "## 3. Hukum Kepler III & Pengukuran Parameter Gravitasi `GM` (E2d)",
+                "",
+                "| Skenario | Jumlah orbit | `N` (Richardson) | Kemiringan `s ± σ_s` | `1,5` dalam `±3σ_s`? | `GM` terukur `± σ_GM` (m³ s⁻²) | `GM` acuan (m³ s⁻²) | Galat relatif `GM` |",
+                "|---|---:|---|---|---:|---|---|---:|",
+            ]
+        )
+        for item in kepler3_e2d:
+            s_str = _md_pm(item["slope"], item["sigma_slope"], val_fmt=".6f", err_fmt=".2e")
+            gm_str = _md_pm(item["GM_measured"], item["sigma_GM"], val_fmt=".6e", err_fmt=".2e")
+            within_str = "ya" if item["slope_within_3sigma"] else "tidak"
+            lines.append(
+                f"| `{item['scenario']}` | {item['n_points']} | `{item['N_low']} / {item['N_high']}` | "
+                f"{s_str} | {within_str} | {gm_str} | {_md_sci(item['GM_ref'], digits=6)} | "
+                f"{_md_sci(item['GM_rel_err'])} |"
+            )
+        lines.append("")
+
+    if e3b:
+        lines.append("## 4. Pencarian Kondisi Awal Numerik (E3b)")
+        lines.append("")
+        if "e3b_1" in e3b:
+            lines.extend(
+                [
+                    "### E3b-1 — Pencarian Orbit Lingkaran (`k_lingkar ± u`)",
+                    "",
+                    "| `N` | `k_lingkar ± u` | `\\|k_lingkar − 1\\|` | Nilai objektif `(r_maks,run − r_min,run)/r₀` |",
+                    "|---:|---|---:|---:|",
+                ]
+            )
+            for item in e3b["e3b_1"]:
+                k_pm = _md_pm(item["k_num"], item["u_richardson"], val_fmt=".8f", err_fmt=".2e")
+                lines.append(
+                    f"| {item['N']} | {k_pm} | {_md_sci(item['abs_numerical_error'])} | "
+                    f"{_md_sci(item['objective_value'])} |"
+                )
+            lines.append("")
+
+        if "e3b_2" in e3b:
+            lines.extend(
+                [
+                    "### E3b-2 — Ambang Lepas Terukur `k* ± u` terhadap `N`",
+                    "",
+                    "| `N` | `r_maks / r₀` | `k*_num ± u` | `k*_ana(r_maks)` | Galat numerik `k*_num − k*_ana` | Bias kriteria `k*_ana − √2` |",
+                    "|---:|---:|---|---:|---:|---:|",
+                ]
+            )
+            for item in e3b["e3b_2"]:
+                k_pm = _md_pm(item["k_num"], item["u_richardson"], val_fmt=".8f", err_fmt=".2e")
+                lines.append(
+                    f"| {item['N']} | {float(cast(float, item['r_max_factor'])):g} | {k_pm} | "
+                    f"{float(cast(float, item['k_analytic'])):.8f} | {_md_sci(item['numerical_error'])} | "
+                    f"{_md_sci(item['criteria_bias'])} |"
+                )
+            lines.append("")
+
+        if "e3b_3" in e3b:
+            lines.extend(
+                [
+                    "### E3b-3 — Pemisahan Bias Kriteria vs Galat Numerik terhadap `r_maks`",
+                    "",
+                    "| `r_maks / r₀` | `N` | `k*_num ± u` | `k*_ana(r_maks)` | Bias kriteria (`k*_ana − √2`) | Galat numerik (`k*_num − k*_ana`) | Galat total (`k*_num − √2`) |",
+                    "|---:|---:|---|---:|---:|---:|---:|",
+                ]
+            )
+            for item in e3b["e3b_3"]:
+                k_pm = _md_pm(item["k_num"], item["u_richardson"], val_fmt=".8f", err_fmt=".2e")
+                lines.append(
+                    f"| {float(cast(float, item['r_max_factor'])):g} | {item['N']} | {k_pm} | "
+                    f"{float(cast(float, item['k_analytic'])):.8f} | {_md_sci(item['criteria_bias'])} | "
+                    f"{_md_sci(item['numerical_error'])} | {_md_sci(item['total_error'])} |"
+                )
+            lines.append("")
+
+    if validation_overview:
+        lines.extend(
+            [
+                "## 5. Ringkasan Validasi Tambahan (E1 & E2b–E3a)",
+                "",
+                "| Eksperimen | Berkas turunan | Metrik kunci |",
+                "|---|---|---|",
+            ]
+        )
+        if "e1a" in validation_overview:
+            d1 = cast(dict[str, object], validation_overview["e1a"])
+            lines.append(
+                f"| `E1a` | `F1.csv` | {d1['n_classification_matches']}/{d1['n_runs']} cocok klasifikasi; "
+                f"`maks \\|r(T_orbit) − r(0)\\|/r₀` = {_md_sci(d1['max_closure_err_over_r0'])} |"
+            )
+        if "e1b" in validation_overview:
+            d1b = cast(dict[str, object], validation_overview["e1b"])
+            ints_1b = cast(list[dict[str, object]], d1b["integrators"])
+            desc_1b = "; ".join(
+                f"`{row['integrator']}`: `maks \\|δε\\|`={_md_sci(row['max_abs_rel_eps_err'])}"
+                for row in ints_1b
+            )
+            lines.append(f"| `E1b` | `F2.csv` | {desc_1b} |")
+        if "e2b" in validation_overview:
+            d2b = cast(dict[str, object], validation_overview["e2b"])
+            lines.append(
+                f"| `E2b` | `F4.csv` | {d2b['n_meets_target_osculating']}/{d2b['n_runs']} lolos elemen oskulasi `< 10⁻³`; "
+                f"`maks \\|Δr/p\\|` (`ω` oskulasi) = {_md_sci(d2b['max_abs_conic_residual_osc_omega_over_p'])} |"
+            )
+        if "e2c" in validation_overview:
+            d2c = cast(dict[str, object], validation_overview["e2c"])
+            ints_2c = cast(list[dict[str, object]], d2c["integrators"])
+            desc_2c = "; ".join(
+                f"`{row['integrator']}`: `maks \\|δ(dA/dt)\\|`={_md_sci(row['max_abs_rel_dA_dt_err'])}"
+                for row in ints_2c
+            )
+            lines.append(
+                f"| `E2c` | `F5.csv` | {d2c['n_sectors']} juring (`maks \\|δA\\|` = {_md_sci(d2c['max_abs_sector_area_rel_err'])}); {desc_2c} |"
+            )
+        if "e3a" in validation_overview:
+            d3a = cast(dict[str, object], validation_overview["e3a"])
+            lines.append(
+                f"| `E3a` | `F7.csv` | {d3a['n_meets_target']}/{d3a['n_runs']} lolos target `< 10⁻³`; "
+                f"`maks \\|res_rel\\|` = {_md_sci(d3a['max_abs_rel_residual'])}; pergantian tanda `ε` di `√2`: "
+                f"{'ya' if d3a['eps_changes_sign_at_sqrt2'] else 'tidak'} |"
+            )
+        lines.append("")
+
+    if sources:
+        lines.extend(
+            [
+                "## 6. Keterlacakan Berkas Sumber Data Turunan",
+                "",
+                "| Eksperimen | Berkas turunan | Jumlah run/entri | Referensi metadata (`run_id` / berkas) | Commit git sumber |",
+                "|---|---|---:|---|---|",
+            ]
+        )
+        order_exp = ("e1a", "e1b", "e2a", "e2b", "e2c", "e2d", "e3a", "e3b", "e3c", "e3d")
+        for exp_id in order_exp:
+            if exp_id not in sources:
+                continue
+            src = sources[exp_id]
+            commits = cast(list[str], src["git_commits"])
+            commit_str = ", ".join(f"`{c}`" for c in commits) if commits else "—"
+            meta_ref = _format_metadata_traceability(
+                exp_id,
+                cast(Sequence[str], src.get("run_ids", ())),
+            )
+            lines.append(
+                f"| `{exp_id.upper()}` | `{src['derived_file']}` | {src['n_records']} | "
+                f"{meta_ref} | {commit_str} |"
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def generate_summary(*, data_dir: Path | str = Path("data")) -> SummaryAnalysisResult:
+    """Agregasi seluruh data turunan E1-E3 menjadi summary.json dan summary.md."""
+    root = Path(data_dir)
+    derived_dir = root / DERIVED_SUBDIR
+    if not derived_dir.is_dir():
+        raise FileNotFoundError(
+            f"Direktori data turunan tidak ditemukan di {derived_dir}. "
+            "Jalankan 'orbitsim analyze' terlebih dahulu."
+        )
+
+    sources: dict[str, dict[str, object]] = {}
+    all_commits: set[str] = set()
+
+    f9_path = derived_dir / F9_FILENAME
+    convergence: dict[str, list[dict[str, object]]] = {"e3c": [], "e3d": []}
+    if f9_path.is_file():
+        f9_rows = _read_csv_dicts(f9_path)
+        all_commits.update(_unique_commits(f9_rows))
+        convergence, f9_sources = _summarize_f9_rows(f9_rows, f9_path)
+        sources.update(f9_sources)
+
+    f3_path = derived_dir / F3_FILENAME
+    f10_path = derived_dir / F10_FILENAME
+    conservation_e2a: list[dict[str, object]] = []
+    if f3_path.is_file():
+        f3_rows = _read_csv_dicts(f3_path)
+        f10_rows = _read_csv_dicts(f10_path) if f10_path.is_file() else None
+        all_commits.update(_unique_commits(f3_rows))
+        if f10_rows:
+            all_commits.update(_unique_commits(f10_rows))
+        conservation_e2a = _summarize_f3_rows(f3_rows, f3_path, f10_rows)
+        sources["e2a"] = {
+            "derived_file": f"{F3_FILENAME}, {F10_FILENAME}" if f10_rows else F3_FILENAME,
+            "git_commits": _unique_commits([*f3_rows, *(f10_rows or [])]),
+            "n_records": len(conservation_e2a),
+            "run_ids": [str(item["run_id"]) for item in conservation_e2a],
+        }
+
+    f6_path = derived_dir / F6_FILENAME
+    kepler3_e2d: list[dict[str, object]] = []
+    if f6_path.is_file():
+        f6_rows = _read_csv_dicts(f6_path)
+        all_commits.update(_unique_commits(f6_rows))
+        kepler3_e2d = _summarize_f6_rows(f6_rows, f6_path)
+        sources["e2d"] = {
+            "derived_file": F6_FILENAME,
+            "git_commits": _unique_commits(f6_rows),
+            "n_records": len(f6_rows),
+            "run_ids": [rid for item in kepler3_e2d for rid in cast(list[str], item["run_ids"])],
+        }
+
+    f8_path = derived_dir / F8_FILENAME
+    e3b_summary: dict[str, list[dict[str, object]]] = {}
+    if f8_path.is_file():
+        f8_rows = _read_csv_dicts(f8_path)
+        all_commits.update(_unique_commits(f8_rows))
+        e3b_summary = _summarize_f8_rows(f8_rows, f8_path)
+        search_only = [r for r in f8_rows if r.get("row_type", "").strip() == "search"]
+        sources["e3b"] = {
+            "derived_file": F8_FILENAME,
+            "git_commits": _unique_commits(f8_rows),
+            "n_records": len(search_only),
+            "run_ids": _unique_ordered(search_only, "run_id"),
+        }
+
+    validation_overview = _summarize_validation_overview(derived_dir, sources, all_commits)
+
+    if not sources:
+        raise FileNotFoundError(
+            f"Tidak ditemukan berkas data turunan (F1.csv..F10.csv) di {derived_dir}."
+        )
+
+    git_commit, git_dirty = get_git_provenance()
+    generated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    source_commits = sorted(all_commits)
+    exp_order = ("e1a", "e1b", "e2a", "e2b", "e2c", "e2d", "e3a", "e3b", "e3c", "e3d")
+    available_experiments = [exp for exp in exp_order if exp in sources]
+
+    provenance: dict[str, object] = {
+        "orbitsim_version": __version__,
+        "generated_at": generated_at,
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "source_commits": source_commits,
+        "available_experiments": available_experiments,
+        "sources": sources,
+    }
+
+    payload: dict[str, object] = {
+        "provenance": provenance,
+        "constants_uncertainty_note": "Ketidakpastian relatif GM acuan (~1e-10) disebutkan dan diabaikan sesuai PRD 6.3.",
+        "convergence": convergence,
+        "conservation_e2a": conservation_e2a,
+        "kepler3_e2d": kepler3_e2d,
+        "initial_condition_search_e3b": e3b_summary,
+        "validation_overview": validation_overview,
+    }
+
+    summary_json_path = derived_dir / SUMMARY_JSON_FILENAME
+    summary_md_path = derived_dir / SUMMARY_MD_FILENAME
+
+    summary_json_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    summary_md_path.write_text(
+        _render_summary_markdown(
+            orbitsim_version=__version__,
+            generated_at=generated_at,
+            git_commit=git_commit,
+            git_dirty=git_dirty,
+            source_commits=source_commits,
+            sources=sources,
+            convergence=convergence,
+            conservation_e2a=conservation_e2a,
+            kepler3_e2d=kepler3_e2d,
+            e3b=e3b_summary,
+            validation_overview=validation_overview,
+        ),
+        encoding="utf-8",
+    )
+
+    return SummaryAnalysisResult(
+        experiment="summary",
+        summary_json=summary_json_path,
+        summary_md=summary_md_path,
+        payload=payload,
+    )
+
+
 def _run_e1a(data_dir: Path) -> AnalysisResult:
     return analyze_e1a(data_dir=data_dir)
 
@@ -2541,6 +4096,14 @@ def _run_e3b(data_dir: Path) -> AnalysisResult:
     return analyze_e3b(data_dir=data_dir)
 
 
+def _run_e3c(data_dir: Path) -> AnalysisResult:
+    return analyze_e3c(data_dir=data_dir)
+
+
+def _run_e3d(data_dir: Path) -> AnalysisResult:
+    return analyze_e3d(data_dir=data_dir)
+
+
 def _has_e2b_inputs(root: Path) -> bool:
     for exp_id in _E2B_SOURCE_EXPERIMENTS:
         for run_dir in list_runs(data_dir=root, experiment=exp_id):
@@ -2567,6 +4130,8 @@ _ANALYZERS: Mapping[str, Callable[[Path], AnalysisResult]] = MappingProxyType(
         "e2d": _run_e2d,
         "e3a": _run_e3a,
         "e3b": _run_e3b,
+        "e3c": _run_e3c,
+        "e3d": _run_e3d,
     }
 )
 
@@ -2578,31 +4143,57 @@ def analyze_experiment(
     *,
     data_dir: Path | str = Path("data"),
 ) -> list[AnalysisResult]:
-    """Jalankan analisis untuk satu eksperimen atau 'all' dari data mentah saja."""
+    """Jalankan analisis untuk satu eksperimen, 'summary', atau 'all'."""
     key = target.strip().lower()
     root = Path(data_dir)
 
     if key in _ANALYZERS:
         return [_ANALYZERS[key](root)]
 
+    if key == "summary":
+        return [generate_summary(data_dir=root)]
+
     if key == "all":
         results: list[AnalysisResult] = []
+        convergence_sections: list[
+            tuple[list[ConvergencePoint], list[ConvergenceIntegratorSummary]]
+        ] = []
+        f9_csv = root / DERIVED_SUBDIR / F9_FILENAME
+
         for exp_id, analyzer in _ANALYZERS.items():
             if exp_id == "e2b":
-                has_data = _has_e2b_inputs(root)
+                if _has_e2b_inputs(root):
+                    results.append(analyzer(root))
             elif exp_id == "e3b":
-                has_data = search_results_path("e3b", data_dir=root).is_file()
+                if search_results_path("e3b", data_dir=root).is_file():
+                    results.append(analyzer(root))
+            elif exp_id in {"e3c", "e3d"}:
+                if list_runs(data_dir=root, experiment=exp_id):
+                    pts, sums = _compute_convergence_experiment(root, exp_id)
+                    convergence_sections.append((pts, sums))
+                    results.append(
+                        ConvergenceAnalysisResult(
+                            experiment=exp_id,
+                            derived_csv=f9_csv,
+                            points=tuple(pts),
+                            integrators=tuple(sums),
+                        )
+                    )
             else:
-                has_data = bool(list_runs(data_dir=root, experiment=exp_id))
-            if has_data:
-                results.append(analyzer(root))
+                if list_runs(data_dir=root, experiment=exp_id):
+                    results.append(analyzer(root))
+
+        if convergence_sections:
+            _write_f9_csv(f9_csv, convergence_sections)
+
         if not results:
             raise FileNotFoundError(
                 f"Tidak ada data mentah eksperimen yang siap dianalisis di {root / 'runs'}."
             )
+        results.append(generate_summary(data_dir=root))
         return results
 
-    available = ", ".join((*SUPPORTED_EXPERIMENTS, "all"))
+    available = ", ".join((*SUPPORTED_EXPERIMENTS, "summary", "all"))
     raise ValueError(
         f"Target eksperimen tidak dikenal: {target!r}. Pilihan tersedia: {available}."
     )
@@ -2610,6 +4201,10 @@ def analyze_experiment(
 
 __all__ = [
     "CIRCULAR_TOL",
+    "CONVERGENCE_MIN_POINTS",
+    "CONVERGENCE_ORDER_TOL",
+    "CONVERGENCE_ROUND_OFF_FLOOR",
+    "CONVERGENCE_UPPER_ERR_LIMIT",
     "E2B_CONIC_TARGET",
     "E2B_OSCULATING_TARGET",
     "E3A_RESIDUAL_TARGET",
@@ -2629,12 +4224,23 @@ __all__ = [
     "F7_FILENAME",
     "F8_COLUMNS",
     "F8_FILENAME",
+    "F9_COLUMNS",
+    "F9_FILENAME",
     "F10_COLUMNS",
     "F10_FILENAME",
     "KEPLER2_SECTOR_COUNT",
     "PARABOLIC_ENERGY_TOL",
+    "SUMMARY_JSON_FILENAME",
+    "SUMMARY_MD_FILENAME",
     "SUPPORTED_EXPERIMENTS",
     "AnalysisResult",
+    "ConvergenceAnalysisResult",
+    "ConvergenceExclusionReason",
+    "ConvergenceFitResult",
+    "ConvergenceIntegratorSummary",
+    "ConvergencePoint",
+    "ConvergencePointFilter",
+    "ConvergenceStatus",
     "E1aAnalysisResult",
     "E1aRunSummary",
     "E1bAnalysisResult",
@@ -2653,6 +4259,7 @@ __all__ = [
     "E3aRunSummary",
     "E3bAnalysisResult",
     "E3bSearchSummary",
+    "SummaryAnalysisResult",
     "analyze_e1a",
     "analyze_e1b",
     "analyze_e2a",
@@ -2661,13 +4268,17 @@ __all__ = [
     "analyze_e2d",
     "analyze_e3a",
     "analyze_e3b",
+    "analyze_e3c",
+    "analyze_e3d",
     "analyze_experiment",
     "classify_trajectory_numeric",
     "closure_error_at_orbit",
     "compute_equal_time_sectors",
     "compute_sector_velocities",
     "find_positive_x_upward_crossings",
+    "fit_convergence_order",
     "fixed_slope_intercept_with_stderr",
+    "generate_summary",
     "linear_regression_with_stderr",
     "measure_orbital_period",
     "relative_angular_momentum_error",

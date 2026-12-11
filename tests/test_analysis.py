@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import ast
 import csv
+import json
 import math
+import re
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +15,9 @@ import pytest
 
 import orbitsim.analysis as analysis_mod
 from orbitsim.analysis import (
+    CONVERGENCE_MIN_POINTS,
+    CONVERGENCE_ROUND_OFF_FLOOR,
+    CONVERGENCE_UPPER_ERR_LIMIT,
     F1_COLUMNS,
     F2_COLUMNS,
     F3_COLUMNS,
@@ -20,8 +26,13 @@ from orbitsim.analysis import (
     F6_COLUMNS,
     F7_COLUMNS,
     F8_COLUMNS,
+    F9_COLUMNS,
     F10_COLUMNS,
+    SUMMARY_JSON_FILENAME,
+    SUMMARY_MD_FILENAME,
     SUPPORTED_EXPERIMENTS,
+    ConvergenceAnalysisResult,
+    ConvergenceFitResult,
     E1aAnalysisResult,
     E1bAnalysisResult,
     E2aAnalysisResult,
@@ -30,6 +41,7 @@ from orbitsim.analysis import (
     E2dAnalysisResult,
     E3aAnalysisResult,
     E3bAnalysisResult,
+    SummaryAnalysisResult,
     analyze_e1a,
     analyze_e1b,
     analyze_e2a,
@@ -38,9 +50,13 @@ from orbitsim.analysis import (
     analyze_e2d,
     analyze_e3a,
     analyze_e3b,
+    analyze_e3c,
+    analyze_e3d,
     analyze_experiment,
     find_positive_x_upward_crossings,
+    fit_convergence_order,
     fixed_slope_intercept_with_stderr,
+    generate_summary,
     linear_regression_with_stderr,
     measure_orbital_period,
     relative_energy_error,
@@ -48,7 +64,8 @@ from orbitsim.analysis import (
 from orbitsim.constants import SUN_EARTH
 from orbitsim.experiment import run_experiment
 from orbitsim.initial_conditions import escape_k_threshold, make_initial_condition
-from orbitsim.io import TRAJECTORY_FILENAME, search_results_path
+from orbitsim.integrators import IntegratorName
+from orbitsim.io import TRAJECTORY_FILENAME, TerminationReason, search_results_path
 
 EXPERIMENTS_DIR = Path(__file__).resolve().parents[1] / "experiments"
 
@@ -101,6 +118,12 @@ def test_analyze_reads_only_from_raw_runs_directory(tmp_path: Path) -> None:
         analyze_e3a(data_dir=tmp_path)
     with pytest.raises(FileNotFoundError):
         analyze_e3b(data_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        analyze_e3c(data_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        analyze_e3d(data_dir=tmp_path)
+    with pytest.raises(FileNotFoundError):
+        generate_summary(data_dir=tmp_path)
     with pytest.raises(FileNotFoundError):
         analyze_experiment("all", data_dir=tmp_path)
 
@@ -236,8 +259,11 @@ def test_analyze_reflects_modified_raw_csv_and_supports_all_target(tmp_path: Pat
     data_dir = tmp_path / "data"
     run_experiment(EXPERIMENTS_DIR / "e1b.yaml", data_dir=data_dir)
     results = analyze_experiment("all", data_dir=data_dir)
-    assert len(results) == 1
+    assert len(results) == 2
     assert isinstance(results[0], E1bAnalysisResult)
+    assert isinstance(results[1], SummaryAnalysisResult)
+    assert (data_dir / "derived" / SUMMARY_JSON_FILENAME).is_file()
+    assert (data_dir / "derived" / SUMMARY_MD_FILENAME).is_file()
 
     # Ubah satu nilai x di data mentah verlet untuk memastikan analisis benar-benar membaca disk
     verlet_run_id = results[0].by_integrator()["verlet"].run_id
@@ -625,6 +651,127 @@ def test_linear_regression_and_fixed_slope_stderr_helpers() -> None:
         fixed_slope_intercept_with_stderr(x[:1], y[:1], slope=1.5)
 
 
+def test_fit_convergence_order_excludes_non_asymptotic_round_off_and_early_termination() -> None:
+    assert CONVERGENCE_UPPER_ERR_LIMIT == pytest.approx(1e-1)
+    assert CONVERGENCE_ROUND_OFF_FLOOR == pytest.approx(1e-11)
+    assert CONVERGENCE_MIN_POINTS == 3
+
+    dts = np.array([1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625], dtype=np.float64)
+    # Kurva acuan orde-4 di rentang tengah (titik 2, 3, 4, 5), ditambah titik divergen, round-off, dan henti dini
+    e_glob = np.array(
+        [
+            0.35,  # > 1e-1 -> non_asymptotic
+            1.2e-2,  # escaped -> early_termination (prioritas lebih tinggi meski <= 1e-1)
+            1.0e-3,  # valid (dt=0.25)
+            6.25e-5,  # valid (dt=0.125)
+            3.90625e-6,  # valid (dt=0.0625)
+            2.44140625e-7,  # valid (dt=0.03125)
+            5.0e-12,  # < 1e-11 -> round_off_floor
+        ],
+        dtype=np.float64,
+    )
+    terms: tuple[TerminationReason, ...] = (
+        "t_end",
+        "escaped",
+        "t_end",
+        "t_end",
+        "t_end",
+        "t_end",
+        "t_end",
+    )
+
+    fit = fit_convergence_order(dts, e_glob, termination_reasons=terms, expected_order=4)
+    assert isinstance(fit, ConvergenceFitResult)
+    assert fit.status == "ok"
+    assert fit.expected_order == 4
+    assert fit.n_total == 7
+    assert fit.n_used == 4
+    assert fit.n_excluded == 3
+    assert fit.p == pytest.approx(4.0, abs=1e-12)
+    assert fit.sigma_p is not None and fit.sigma_p < 1e-12
+    assert fit.intercept is not None
+    assert fit.sigma_intercept is not None
+    assert fit.within_order_tol is True
+
+    assert len(fit.points) == 7
+    assert [pt.included_in_fit for pt in fit.points] == [
+        False,
+        False,
+        True,
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert [pt.exclusion_reason for pt in fit.points] == [
+        "non_asymptotic",
+        "early_termination",
+        "",
+        "",
+        "",
+        "",
+        "round_off_floor",
+    ]
+
+    # Batas inklusif tepat pada 1e-1 dan 1e-11 serta tepat 3 titik tersisa
+    boundary_dts = np.array([1.0, 0.1, 0.01, 0.001], dtype=np.float64)
+    boundary_err = np.array([1e-1, 1e-6, 1e-11, 0.0], dtype=np.float64)
+    # Pangkat 5: 1e-1, 1e-6, 1e-11 pada dt=1, 0.1, 0.01; dt=0.001 punya e=0 -> round_off_floor
+    boundary_fit = fit_convergence_order(boundary_dts, boundary_err, expected_order=5)
+    assert boundary_fit.status == "ok"
+    assert boundary_fit.n_used == 3
+    assert boundary_fit.n_excluded == 1
+    assert boundary_fit.p == pytest.approx(5.0, abs=1e-12)
+    assert boundary_fit.points[0].included_in_fit is True
+    assert boundary_fit.points[2].included_in_fit is True
+    assert boundary_fit.points[3].included_in_fit is False
+    assert boundary_fit.points[3].exclusion_reason == "round_off_floor"
+
+
+def test_fit_convergence_order_reports_insufficient_when_fewer_than_three_points_remain() -> None:
+    dts = np.array([1.0, 0.5, 0.25, 0.125], dtype=np.float64)
+
+    # Kasus 2 titik tersisa
+    fit_two = fit_convergence_order(
+        dts,
+        np.array([0.5, 0.2, 5e-2, 1e-2], dtype=np.float64),
+        expected_order=1,
+    )
+    assert fit_two.status == "tidak cukup"
+    assert fit_two.n_total == 4
+    assert fit_two.n_used == 2
+    assert fit_two.n_excluded == 2
+    assert fit_two.p is None
+    assert fit_two.sigma_p is None
+    assert fit_two.intercept is None
+    assert fit_two.sigma_intercept is None
+    assert fit_two.within_order_tol is None
+    assert [pt.exclusion_reason for pt in fit_two.points] == [
+        "non_asymptotic",
+        "non_asymptotic",
+        "",
+        "",
+    ]
+
+    # Kasus 0 titik tersisa (collision + non_asymptotic + round_off_floor)
+    fit_zero = fit_convergence_order(
+        dts,
+        np.array([0.8, 1e-3, 1e-12, float("inf")], dtype=np.float64),
+        termination_reasons=("t_end", "collision", "t_end", "t_end"),
+        expected_order=2,
+    )
+    assert fit_zero.status == "tidak cukup"
+    assert fit_zero.n_used == 0
+    assert fit_zero.n_excluded == 4
+    assert fit_zero.p is None
+    assert [pt.exclusion_reason for pt in fit_zero.points] == [
+        "non_asymptotic",
+        "early_termination",
+        "round_off_floor",
+        "non_asymptotic",
+    ]
+
+
 def test_e2d_pipeline_produces_f6_and_satisfies_kepler3_criteria(tmp_path: Path) -> None:
     cfg_path = tmp_path / "e2d_mini.yaml"
     cfg_path.write_text(
@@ -903,8 +1050,149 @@ searches:
     )
 
 
+def test_e3c_and_e3d_pipeline_produces_f9_with_exclusions_and_orders(tmp_path: Path) -> None:
+    cfg_e3d = tmp_path / "e3d_mini.yaml"
+    cfg_e3d.write_text(
+        """\
+id: e3d
+description: E3d resolusi CI untuk verifikasi Seam 2
+scenario: sun_earth
+k: 1.6
+integrators: [euler, euler_cromer, verlet, rk4]
+N: [25, 100, 200, 400, 800, 1600, 3200]
+t_end: {ref_periods: 2}
+r_max_factor: 50
+""",
+        encoding="utf-8",
+    )
+    cfg_e3c = tmp_path / "e3c_mini.yaml"
+    cfg_e3c.write_text(
+        """\
+id: e3c
+description: E3c resolusi CI untuk verifikasi Seam 2
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: [25, 50, 100, 200, 400, 800]
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    run_experiment(cfg_e3d, data_dir=data_dir)
+    res_d_only = analyze_e3d(data_dir=data_dir)
+    assert isinstance(res_d_only, ConvergenceAnalysisResult)
+    assert res_d_only.experiment == "e3d"
+    assert res_d_only.derived_csv == data_dir / "derived" / "F9.csv"
+    assert res_d_only.derived_files == (res_d_only.derived_csv,)
+    assert res_d_only.derived_csv.is_file()
+    assert len(res_d_only.points) == 4 * 7
+
+    d_by_int = res_d_only.by_integrator()
+    assert set(d_by_int.keys()) == {"euler", "euler_cromer", "verlet", "rk4"}
+    expected_orders: tuple[tuple[IntegratorName, int], ...] = (
+        ("euler", 1),
+        ("euler_cromer", 1),
+        ("verlet", 2),
+        ("rk4", 4),
+    )
+    for integ, expected in expected_orders:
+        summary = d_by_int[integ]
+        assert summary.expected_order == expected
+        assert summary.fit_status == "ok"
+        assert summary.p_observed is not None
+        assert summary.sigma_p is not None and summary.sigma_p > 0.0
+        assert summary.within_order_tol is True
+        assert abs(summary.p_observed - expected) <= 0.15
+
+    # Pengecualian otomatis pada E3d: N<=200 untuk Euler/EC, N=25 untuk Verlet, N=3200 (round_off_floor) untuk RK4
+    for sym_first in ("euler", "euler_cromer"):
+        pts_map = {pt.N: pt for pt in d_by_int[sym_first].points}
+        assert all(
+            not pts_map[n].included_in_fit and pts_map[n].exclusion_reason == "non_asymptotic"
+            for n in (25, 100, 200)
+        )
+        assert all(pts_map[n].included_in_fit for n in (400, 800, 1600, 3200))
+
+    verlet_d_pts = {pt.N: pt for pt in d_by_int["verlet"].points}
+    assert verlet_d_pts[25].included_in_fit is False
+    assert verlet_d_pts[25].exclusion_reason == "non_asymptotic"
+    assert all(verlet_d_pts[n].included_in_fit for n in (100, 200, 400, 800, 1600, 3200))
+
+    rk4_d_pts = {pt.N: pt for pt in d_by_int["rk4"].points}
+    assert rk4_d_pts[3200].included_in_fit is False
+    assert rk4_d_pts[3200].exclusion_reason == "round_off_floor"
+    assert all(rk4_d_pts[n].included_in_fit for n in (25, 100, 200, 400, 800, 1600))
+
+    # Jalankan E3c lalu verifikasi F9.csv mempertahankan e3c DAN e3d (tidak saling menimpa)
+    run_experiment(cfg_e3c, data_dir=data_dir)
+    res_c = analyze_e3c(data_dir=data_dir)
+    assert res_c.experiment == "e3c"
+    assert len(res_c.points) == 4 * 6
+
+    c_by_int = res_c.by_integrator()
+    assert c_by_int["euler"].fit_status == "tidak cukup"
+    assert c_by_int["euler"].n_points_used == 0
+    assert c_by_int["euler"].p_observed is None
+    assert "tidak cukup" in c_by_int["euler"].calibration_note or "< 3" in c_by_int["euler"].calibration_note
+
+    assert c_by_int["verlet"].fit_status == "ok"
+    assert c_by_int["verlet"].within_order_tol is True
+    assert c_by_int["verlet"].p_observed == pytest.approx(2.0, abs=0.15)
+    verlet_c_pts = {pt.N: pt for pt in c_by_int["verlet"].points}
+    assert verlet_c_pts[25].exclusion_reason == "non_asymptotic"
+
+    assert c_by_int["euler_cromer"].fit_status == "ok"
+    assert c_by_int["euler_cromer"].p_observed == pytest.approx(2.0, abs=0.15)
+    assert c_by_int["euler_cromer"].p_max_pos == pytest.approx(1.0, abs=0.15)
+    assert "superkonvergensi" in c_by_int["euler_cromer"].calibration_note.lower()
+
+    assert c_by_int["rk4"].fit_status == "ok"
+    assert c_by_int["rk4"].p_observed is not None and c_by_int["rk4"].p_observed > 3.8
+
+    with res_c.derived_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+    assert tuple(rows[0]) == F9_COLUMNS
+    assert len(rows) == 1 + (4 * 6) + (4 * 7)
+    exp_col = [row[0] for row in rows[1:]]
+    assert exp_col[: 4 * 6] == ["e3c"] * (4 * 6)
+    assert exp_col[4 * 6 :] == ["e3d"] * (4 * 7)
+
+    # Memanggil analyze_e3d ulang juga tetap menyimpan e3c + e3d di F9.csv
+    res_d_after = analyze_e3d(data_dir=data_dir)
+    with res_d_after.derived_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows_after = list(csv.reader(fh))
+    assert len(rows_after) == 1 + (4 * 6) + (4 * 7)
+
+    # Mutasi satu nilai posisi di trajectory.csv mentah mengubah e_glob pada re-analisis (ADR 0003)
+    target_pt = verlet_d_pts[400]
+    raw_csv = data_dir / "runs" / target_pt.run_id / TRAJECTORY_FILENAME
+    lines = raw_csv.read_text(encoding="utf-8").splitlines()
+    last_parts = lines[-1].split(",")
+    last_parts[1] = f"{float(last_parts[1]) * 1.001:.17g}"
+    lines[-1] = ",".join(last_parts)
+    raw_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    re_d = analyze_e3d(data_dir=data_dir)
+    re_pt = next(p for p in re_d.by_integrator()["verlet"].points if p.N == 400)
+    assert re_pt.e_glob != target_pt.e_glob
+
+
 def test_supported_experiments_and_analyze_all_includes_e2_and_e2b_fallback(tmp_path: Path) -> None:
-    assert SUPPORTED_EXPERIMENTS == ("e1a", "e1b", "e2a", "e2b", "e2c", "e2d", "e3a", "e3b")
+    assert SUPPORTED_EXPERIMENTS == (
+        "e1a",
+        "e1b",
+        "e2a",
+        "e2b",
+        "e2c",
+        "e2d",
+        "e3a",
+        "e3b",
+        "e3c",
+        "e3d",
+    )
 
     configs = {
         "e1a": """\
@@ -983,6 +1271,26 @@ searches:
     tol: 1.0e-4
     t_end_factor: 1.2
 """,
+        "e3c": """\
+id: e3c
+description: Mini E3c untuk analyze all
+scenario: sun_earth
+k: 1.2
+integrators: [euler, verlet]
+N: [25, 50, 100, 200]
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        "e3d": """\
+id: e3d
+description: Mini E3d untuk analyze all
+scenario: sun_earth
+k: 1.6
+integrators: [euler, verlet]
+N: [50, 100, 200, 400]
+t_end: {ref_periods: 2}
+r_max_factor: 50
+""",
     }
     data_dir = tmp_path / "data"
     for name, content in configs.items():
@@ -999,6 +1307,9 @@ searches:
         "e2d",
         "e3a",
         "e3b",
+        "e3c",
+        "e3d",
+        "summary",
     ]
 
     derived_names = {p.name for res in results for p in res.derived_files}
@@ -1010,11 +1321,253 @@ searches:
         "F6.csv",
         "F7.csv",
         "F8.csv",
+        "F9.csv",
         "F10.csv",
+        "summary.json",
+        "summary.md",
     }
     for fname in derived_names:
         assert (data_dir / "derived" / fname).is_file()
 
 
+def test_generate_summary_writes_json_and_markdown_from_derived_only(tmp_path: Path) -> None:
+    configs = {
+        "e1a": """\
+id: e1a
+description: Mini E1a untuk summary
+integrator: verlet
+N: 100
+r_max_factor: 20
+runs:
+  - scenario: sun_earth
+    k: [0.7, 1.0, 1.2]
+    t_end: {orbits: 1}
+  - scenario: sun_earth
+    k: 1.6
+    t_end: {ref_periods: 10}
+""",
+        "e1b": """\
+id: e1b
+description: Mini E1b untuk summary
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 40
+t_end: {orbits: 2}
+r_max_factor: 50
+""",
+        "e2a": """\
+id: e2a
+description: Mini E2a untuk summary
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 40
+t_end: {orbits: 25}
+r_max_factor: 50
+""",
+        "e2b": """\
+id: e2b
+description: Mini E2b untuk summary
+scenario: sun_earth
+k: [0.5, 1.0, 1.2]
+integrator: verlet
+N: 200
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        "e2c": """\
+id: e2c
+description: Mini E2c untuk summary
+scenario: sun_earth
+k: 1.2
+integrators: [verlet, rk4]
+N: 100
+t_end: {orbits: 1}
+r_max_factor: 50
+output_stride: 1
+""",
+        "e2d": """\
+id: e2d
+description: Mini E2d untuk summary
+integrator: verlet
+N: [100, 200]
+t_end: {orbits: 2}
+r_max_factor: 50
+runs:
+  - scenario: sun_earth
+    k: [0.8, 1.0, 1.2]
+  - scenario: earth_leo
+    k: [1.0, 1.1, 1.2]
+""",
+        "e3a": """\
+id: e3a
+description: Mini E3a untuk summary
+integrator: verlet
+N: 100
+r_max_factor: 15
+runs:
+  - scenario: sun_earth
+    k: [0.7, 1.0]
+    t_end: {orbits: 2}
+  - scenario: sun_earth
+    k: [sqrt2, 1.6]
+    t_end: {ref_periods: 20}
+""",
+        "e3b": """\
+id: e3b
+description: Mini E3b untuk summary
+scenario: sun_earth
+integrator: verlet
+searches:
+  - id: e3b_1
+    kind: circular
+    N: [40, 80]
+    k_bracket: [0.9, 1.1]
+    tol: 1.0e-4
+    t_end: {ref_periods: 2}
+    r_max_factor: 50
+  - id: e3b_2
+    kind: escape_threshold
+    N: [40, 80]
+    r_max_factor: 15
+    k_bracket: [1.2, 1.5]
+    tol: 1.0e-4
+    t_end_factor: 1.2
+  - id: e3b_3
+    kind: escape_threshold
+    N: 60
+    richardson_N: 30
+    r_max_factor: [10, 20]
+    k_bracket: [1.2, 1.5]
+    tol: 1.0e-4
+    t_end_factor: 1.2
+""",
+        "e3c": """\
+id: e3c
+description: Mini E3c untuk summary
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: [25, 50, 100, 200, 400]
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        "e3d": """\
+id: e3d
+description: Mini E3d untuk summary
+scenario: sun_earth
+k: 1.6
+integrators: [euler, euler_cromer, verlet, rk4]
+N: [25, 100, 200, 400, 800, 1600]
+t_end: {ref_periods: 2}
+r_max_factor: 50
+""",
+    }
+    data_dir = tmp_path / "data"
+    for name, content in configs.items():
+        cfg = tmp_path / f"{name}.yaml"
+        cfg.write_text(content, encoding="utf-8")
+        run_experiment(cfg, data_dir=data_dir)
 
+    analyze_experiment("all", data_dir=data_dir)
 
+    # Hapus data mentah sepenuhnya dan buktikan generate_summary hanya membaca data turunan (ADR 0003)
+    shutil.rmtree(data_dir / "runs")
+    summary_res = generate_summary(data_dir=data_dir)
+    assert isinstance(summary_res, SummaryAnalysisResult)
+    assert summary_res.experiment == "summary"
+    assert summary_res.summary_json == data_dir / "derived" / SUMMARY_JSON_FILENAME
+    assert summary_res.summary_md == data_dir / "derived" / SUMMARY_MD_FILENAME
+    assert summary_res.derived_files == (summary_res.summary_json, summary_res.summary_md)
+    assert summary_res.summary_json.is_file()
+    assert summary_res.summary_md.is_file()
+
+    payload = json.loads(summary_res.summary_json.read_text(encoding="utf-8"))
+    assert "provenance" in payload
+    assert payload["provenance"]["source_commits"]
+    assert set(payload["provenance"]["available_experiments"]) >= {
+        "e1a",
+        "e1b",
+        "e2a",
+        "e2b",
+        "e2c",
+        "e2d",
+        "e3a",
+        "e3b",
+        "e3c",
+        "e3d",
+    }
+
+    conv = payload["convergence"]
+    assert len(conv["e3c"]) == 4
+    assert len(conv["e3d"]) == 4
+    e3c_by_int = {item["integrator"]: item for item in conv["e3c"]}
+    e3d_by_int = {item["integrator"]: item for item in conv["e3d"]}
+    assert e3c_by_int["euler"]["fit_status"] == "tidak cukup"
+    assert e3c_by_int["verlet"]["p_observed"] == pytest.approx(2.0, abs=0.15)
+    assert e3d_by_int["verlet"]["p_observed"] == pytest.approx(2.0, abs=0.15)
+
+    e2a_by_int = {item["integrator"]: item for item in payload["conservation_e2a"]}
+    assert set(e2a_by_int.keys()) == {"euler", "euler_cromer", "verlet", "rk4"}
+    assert e2a_by_int["verlet"]["max_abs_rel_h_err"] < 1e-12
+
+    kepler3 = {item["scenario"]: item for item in payload["kepler3_e2d"]}
+    assert set(kepler3.keys()) == {"sun_earth", "earth_leo"}
+    for scen_row in kepler3.values():
+        assert scen_row["unit_GM"] == "m^3 s^-2"
+        assert scen_row["sigma_slope"] >= 0.0
+        assert scen_row["sigma_GM"] >= 0.0
+
+    e3b_search = payload["initial_condition_search_e3b"]
+    assert set(e3b_search.keys()) == {"e3b_1", "e3b_2", "e3b_3"}
+    assert len(e3b_search["e3b_1"]) == 2
+    assert all(
+        row["objective_value"] is not None and row["objective_value"] < 1e-3
+        for row in e3b_search["e3b_1"]
+    )
+    assert len(e3b_search["e3b_2"]) == 2
+    assert len(e3b_search["e3b_3"]) == 2
+    assert all("criteria_bias" in row and "numerical_error" in row for row in e3b_search["e3b_3"])
+
+    overview = payload["validation_overview"]
+    assert {"e1a", "e1b", "e2b", "e2c", "e3a"} <= set(overview.keys())
+
+    md_text = summary_res.summary_md.read_text(encoding="utf-8")
+    assert "|" in md_text
+    assert "±" in md_text
+    assert "m³ s⁻²" in md_text
+    assert "T_orbit" in md_text
+    assert "r₀" in md_text
+    assert "orde teramati" in md_text.lower()
+    assert "bias kriteria" in md_text.lower()
+    assert "galat numerik" in md_text.lower()
+    assert "tidak cukup" in md_text
+    assert "F9.csv" in md_text
+    assert "non-asimtotik" in md_text
+    assert "non_asymptotic" not in md_text
+    assert "round_off_floor" not in md_text
+    assert "(r_maks,run − r_min,run)/r₀" in md_text
+    assert "meta.json" in md_text
+    assert "e3b__searches.json" in md_text
+    e3c_run_ids = payload["provenance"]["sources"]["e3c"]["run_ids"]
+    assert any(rid in md_text for rid in e3c_run_ids)
+    for commit in payload["provenance"]["source_commits"]:
+        assert commit in md_text
+
+    table_blocks: list[list[str]] = []
+    current_block: list[str] = []
+    for raw_line in md_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("|") and stripped.endswith("|"):
+            current_block.append(stripped)
+        elif current_block:
+            table_blocks.append(current_block)
+            current_block = []
+    if current_block:
+        table_blocks.append(current_block)
+
+    assert len(table_blocks) >= 6
+    for block in table_blocks:
+        col_counts = [len(re.split(r"(?<!\\)\|", row)) for row in block]
+        assert len(set(col_counts)) == 1

@@ -432,6 +432,48 @@ def test_load_e3b_yaml_expands_eighteen_search_specs() -> None:
     assert all(s.N == 500 for s in e3b_3_companion)
 
 
+def test_load_e3c_yaml_expands_36_elliptic_convergence_runs() -> None:
+    cfg = load_experiment_config(EXPERIMENTS_DIR / "e3c.yaml")
+    assert cfg.id == "e3c"
+    assert cfg.description.strip()
+    assert cfg.search_specs == ()
+    assert len(cfg.run_specs) == 36
+
+    expected_integrators = ["euler", "euler_cromer", "verlet", "rk4"]
+    expected_ns = [25, 50, 100, 200, 400, 800, 1600, 3200, 6400]
+
+    for integ in expected_integrators:
+        integ_runs = [r for r in cfg.run_specs if r.integrator == integ]
+        assert [r.N for r in integ_runs] == expected_ns
+
+    for spec in cfg.run_specs:
+        assert spec.scenario == "sun_earth"
+        assert spec.k == pytest.approx(1.2)
+        assert spec.t_end == TimeHorizon(unit="orbits", value=1.0)
+        assert spec.r_max_factor == 50.0
+
+
+def test_load_e3d_yaml_expands_36_hyperbolic_convergence_runs() -> None:
+    cfg = load_experiment_config(EXPERIMENTS_DIR / "e3d.yaml")
+    assert cfg.id == "e3d"
+    assert cfg.description.strip()
+    assert cfg.search_specs == ()
+    assert len(cfg.run_specs) == 36
+
+    expected_integrators = ["euler", "euler_cromer", "verlet", "rk4"]
+    expected_ns = [25, 50, 100, 200, 400, 800, 1600, 3200, 6400]
+
+    for integ in expected_integrators:
+        integ_runs = [r for r in cfg.run_specs if r.integrator == integ]
+        assert [r.N for r in integ_runs] == expected_ns
+
+    for spec in cfg.run_specs:
+        assert spec.scenario == "sun_earth"
+        assert spec.k == pytest.approx(1.6)
+        assert spec.t_end == TimeHorizon(unit="ref_periods", value=2.0)
+        assert spec.r_max_factor == 50.0
+
+
 @pytest.mark.parametrize(
     "yaml_text",
     [
