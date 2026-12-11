@@ -24,20 +24,20 @@ from orbitsim.io import (
     AnalyticMetadata,
     RawRun,
     RunMetadata,
-    SearchBatch,
     SearchRecord,
-    build_search_batch,
+    SearchResults,
+    build_search_results,
     format_k_token,
     get_git_provenance,
     list_runs,
-    list_search_batches,
+    list_search_results,
     make_run_id,
     package_raw_dataset,
     read_run,
-    read_search_batch,
-    search_batch_path,
+    read_search_results,
+    search_results_path,
     write_run,
-    write_search_batch,
+    write_search_results,
 )
 from orbitsim.simulate import simulate
 
@@ -264,11 +264,11 @@ def test_list_runs_and_package_raw_dataset(tmp_path: Path) -> None:
             assert zf.read(f"data/runs/{meta_obj.run_id}/{TRAJECTORY_FILENAME}") == src_csv
 
 
-def test_search_batch_round_trip_and_package_inclusion(tmp_path: Path) -> None:
+def test_search_results_round_trip_and_package_inclusion(tmp_path: Path) -> None:
     assert SEARCH_RESULTS_SUFFIX == "__searches.json"
     expected_path = tmp_path / "runs" / "e3b__searches.json"
-    assert search_batch_path("e3b", data_dir=tmp_path) == expected_path
-    assert list_search_batches(data_dir=tmp_path) == []
+    assert search_results_path("e3b", data_dir=tmp_path) == expected_path
+    assert list_search_results(data_dir=tmp_path) == []
 
     rec_circ = SearchRecord(
         sub_experiment="e3b_1",
@@ -329,24 +329,24 @@ def test_search_batch_round_trip_and_package_inclusion(tmp_path: Path) -> None:
         run_id="e3b_3_rmax10__sun_earth__k1.3484001__verlet__N500",
     )
 
-    batch = build_search_batch("e3b", "Uji pencarian E3b", (rec_circ, rec_esc))
-    assert isinstance(batch, SearchBatch)
-    assert batch.orbitsim_version == __version__
-    assert isinstance(batch.git_dirty, bool)
-    datetime.fromisoformat(batch.created_at)
+    search_results = build_search_results("e3b", "Uji pencarian E3b", (rec_circ, rec_esc))
+    assert isinstance(search_results, SearchResults)
+    assert search_results.orbitsim_version == __version__
+    assert isinstance(search_results.git_dirty, bool)
+    datetime.fromisoformat(search_results.created_at)
 
-    written_path = write_search_batch(batch, data_dir=tmp_path)
+    written_path = write_search_results(search_results, data_dir=tmp_path)
     assert written_path == expected_path
     assert written_path.is_file()
 
     # File pencarian tidak boleh dikira sebagai direktori run mentah oleh list_runs
     assert list_runs(data_dir=tmp_path) == []
-    assert list_search_batches(data_dir=tmp_path) == [expected_path]
-    assert list_search_batches(data_dir=tmp_path, experiment="e3b") == [expected_path]
-    assert list_search_batches(data_dir=tmp_path, experiment="e3a") == []
+    assert list_search_results(data_dir=tmp_path) == [expected_path]
+    assert list_search_results(data_dir=tmp_path, experiment="e3b") == [expected_path]
+    assert list_search_results(data_dir=tmp_path, experiment="e3a") == []
 
-    loaded = read_search_batch(written_path)
-    assert loaded == batch
+    loaded = read_search_results(written_path)
+    assert loaded == search_results
 
     # Pastikan hanya data mentah pencarian (tidak memuat kunci analitik/bias)
     raw_json = json.loads(written_path.read_text(encoding="utf-8"))
@@ -355,7 +355,7 @@ def test_search_batch_round_trip_and_package_inclusion(tmp_path: Path) -> None:
         assert "criteria_bias" not in rec_dict
         assert "numerical_error" not in rec_dict
 
-    # Kemas ke zip hanya dengan search batch (dan bersama run mentah)
+    # Kemas ke zip hanya dengan berkas pencarian mentah (dan bersama run mentah)
     zip_only_search = tmp_path / "search_only.zip"
     package_raw_dataset(data_dir=tmp_path, output_path=zip_only_search)
     with zipfile.ZipFile(zip_only_search, "r") as zf:
@@ -375,7 +375,7 @@ def test_search_batch_round_trip_and_package_inclusion(tmp_path: Path) -> None:
         )
 
 
-def test_read_search_batch_rejects_invalid_payloads(tmp_path: Path) -> None:
+def test_read_search_results_rejects_invalid_payloads(tmp_path: Path) -> None:
     rec = SearchRecord(
         sub_experiment="e3b_1",
         kind="circular",
@@ -405,8 +405,8 @@ def test_read_search_batch_rejects_invalid_payloads(tmp_path: Path) -> None:
         is_richardson_companion=False,
         run_id="e3b_1__sun_earth__k1.0__verlet__N100",
     )
-    batch = build_search_batch("e3b", "Uji validasi", (rec,))
-    path = write_search_batch(batch, data_dir=tmp_path)
+    search_results = build_search_results("e3b", "Uji validasi", (rec,))
+    path = write_search_results(search_results, data_dir=tmp_path)
     base_data = json.loads(path.read_text(encoding="utf-8"))
 
     # 1. Records kosong
@@ -414,7 +414,7 @@ def test_read_search_batch_rejects_invalid_payloads(tmp_path: Path) -> None:
     bad_path = tmp_path / "bad.json"
     bad_path.write_text(json.dumps(bad_empty), encoding="utf-8")
     with pytest.raises(ValueError):
-        read_search_batch(bad_path)
+        read_search_results(bad_path)
 
     # 2. Mutasi berbagai field record tidak sah
     mutations: list[dict[str, object]] = [
@@ -431,12 +431,13 @@ def test_read_search_batch_rejects_invalid_payloads(tmp_path: Path) -> None:
         payload = dict(base_data, records=[mutated_rec])
         bad_path.write_text(json.dumps(payload), encoding="utf-8")
         with pytest.raises((ValueError, TypeError)):
-            read_search_batch(bad_path)
+            read_search_results(bad_path)
 
     # 3. Field wajib hilang
     missing_rec = dict(base_data["records"][0])
     missing_rec.pop("run_id")
     bad_path.write_text(json.dumps(dict(base_data, records=[missing_rec])), encoding="utf-8")
     with pytest.raises(ValueError):
-        read_search_batch(bad_path)
+        read_search_results(bad_path)
+
 

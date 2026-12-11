@@ -19,11 +19,11 @@ from orbitsim.io import (
     RunMetadata,
     SearchKind,
     SearchRecord,
-    build_search_batch,
+    build_search_results,
     get_git_provenance,
     make_run_id,
     write_run,
-    write_search_batch,
+    write_search_results,
 )
 from orbitsim.simulate import DEFAULT_R_MAX_FACTOR, SimulationResult, simulate
 
@@ -309,44 +309,50 @@ def _parse_t_end(raw: object) -> TimeHorizon:
     return TimeHorizon(unit=cast(HorizonUnit, unit_key), value=val)
 
 
-def _merge_run_block(defaults: dict[str, object], override_raw: object, index: int) -> dict[str, object]:
-    override = _as_str_dict(override_raw, f"runs[{index}]")
-    unknown = set(override.keys()) - _ALLOWED_BLOCK_KEYS
+def _merge_override_block(
+    defaults: dict[str, object],
+    override_raw: object,
+    label: str,
+    allowed_keys: frozenset[str],
+    *,
+    allow_speed_and_rmax_keys: bool = False,
+) -> dict[str, object]:
+    override = _as_str_dict(override_raw, label)
+    unknown = set(override.keys()) - allowed_keys
     if unknown:
-        raise ValueError(f"Kunci tidak dikenal pada runs[{index}]: {sorted(unknown)}.")
+        raise ValueError(f"Kunci tidak dikenal pada {label}: {sorted(unknown)}.")
 
-    if "k" in override and "v0" in override:
-        raise ValueError(f"runs[{index}] tidak boleh menentukan 'k' dan 'v0' bersamaan.")
-    if "integrator" in override and "integrators" in override:
-        raise ValueError(
-            f"runs[{index}] tidak boleh menentukan 'integrator' dan 'integrators' bersamaan."
-        )
-    if "scenario" in override and "scenarios" in override:
-        raise ValueError(
-            f"runs[{index}] tidak boleh menentukan 'scenario' dan 'scenarios' bersamaan."
-        )
-    if "r_max" in override and "r_max_factor" in override:
-        raise ValueError(
-            f"runs[{index}] tidak boleh menentukan 'r_max' dan 'r_max_factor' bersamaan."
-        )
+    conflict_pairs: list[tuple[str, str]] = [
+        ("integrator", "integrators"),
+        ("scenario", "scenarios"),
+    ]
+    if allow_speed_and_rmax_keys:
+        conflict_pairs.extend([("k", "v0"), ("r_max", "r_max_factor")])
+
+    for key_a, key_b in conflict_pairs:
+        if key_a in override and key_b in override:
+            raise ValueError(
+                f"{label} tidak boleh menentukan {key_a!r} dan {key_b!r} bersamaan."
+            )
 
     merged = dict(defaults)
-    if "k" in override:
-        merged.pop("v0", None)
-    if "v0" in override:
-        merged.pop("k", None)
-    if "integrator" in override or "integrators" in override:
-        merged.pop("integrator", None)
-        merged.pop("integrators", None)
-    if "scenario" in override or "scenarios" in override:
-        merged.pop("scenario", None)
-        merged.pop("scenarios", None)
-    if "r_max" in override or "r_max_factor" in override:
-        merged.pop("r_max", None)
-        merged.pop("r_max_factor", None)
+    for key_a, key_b in conflict_pairs:
+        if key_a in override or key_b in override:
+            merged.pop(key_a, None)
+            merged.pop(key_b, None)
 
     merged.update(override)
     return merged
+
+
+def _merge_run_block(defaults: dict[str, object], override_raw: object, index: int) -> dict[str, object]:
+    return _merge_override_block(
+        defaults,
+        override_raw,
+        f"runs[{index}]",
+        _ALLOWED_BLOCK_KEYS,
+        allow_speed_and_rmax_keys=True,
+    )
 
 
 def _expand_block(
@@ -655,7 +661,7 @@ def search_escape_threshold_k(
     t_end_factor: float = 1.2,
     max_iter: int = 200,
 ) -> EscapeSearchResult:
-    """Cari ambang lepas terukur k* (E3b-2/3) memakai biseksi dengan deteksi apocenter."""
+    """Cari ambang lepas terukur k* (E3b-2/3) memakai biseksi dengan deteksi aposentrum."""
     scen = _resolve_scenario_arg(scenario)
     n_val = _parse_positive_int("N", N)
     integ_spec = get_integrator(integrator)
@@ -734,30 +740,12 @@ def _merge_search_block(
     override_raw: object,
     index: int,
 ) -> dict[str, object]:
-    override = _as_str_dict(override_raw, f"searches[{index}]")
-    unknown = set(override.keys()) - _ALLOWED_SEARCH_BLOCK_KEYS
-    if unknown:
-        raise ValueError(f"Kunci tidak dikenal pada searches[{index}]: {sorted(unknown)}.")
-
-    if "integrator" in override and "integrators" in override:
-        raise ValueError(
-            f"searches[{index}] tidak boleh menentukan 'integrator' dan 'integrators' bersamaan."
-        )
-    if "scenario" in override and "scenarios" in override:
-        raise ValueError(
-            f"searches[{index}] tidak boleh menentukan 'scenario' dan 'scenarios' bersamaan."
-        )
-
-    merged = dict(defaults)
-    if "integrator" in override or "integrators" in override:
-        merged.pop("integrator", None)
-        merged.pop("integrators", None)
-    if "scenario" in override or "scenarios" in override:
-        merged.pop("scenario", None)
-        merged.pop("scenarios", None)
-
-    merged.update(override)
-    return merged
+    return _merge_override_block(
+        defaults,
+        override_raw,
+        f"searches[{index}]",
+        _ALLOWED_SEARCH_BLOCK_KEYS,
+    )
 
 
 def _expand_search_block(
@@ -964,6 +952,47 @@ def load_experiment_config(config_path: Path | str) -> ExperimentConfig:
     return ExperimentConfig(id=exp_id, description=description, run_specs=tuple(specs))
 
 
+def _build_search_record(
+    spec: SearchSpec,
+    search_res: CircularSearchResult | EscapeSearchResult,
+    meta: RunMetadata,
+    *,
+    t_end_s: float,
+    t_end_factor: float | None,
+    ref_periods: float | None,
+    objective_value: float | None,
+) -> SearchRecord:
+    return SearchRecord(
+        sub_experiment=spec.sub_experiment,
+        kind=spec.kind,
+        scenario=meta.scenario,
+        GM=meta.GM,
+        r0=meta.r0,
+        R_central=meta.R_central,
+        integrator=meta.integrator,
+        N=meta.N,
+        dt_s=meta.dt_s,
+        r_max_factor=spec.r_max_factor,
+        r_max=meta.r_max,
+        t_end_s=t_end_s,
+        t_end_factor=t_end_factor,
+        ref_periods=ref_periods,
+        k_bracket_low=spec.k_bracket[0],
+        k_bracket_high=spec.k_bracket[1],
+        tol=spec.tol,
+        k_found=search_res.k_found,
+        k_low_final=search_res.k_low,
+        k_high_final=search_res.k_high,
+        bracket_width=search_res.bracket_width,
+        objective_value=objective_value,
+        k_found_termination=search_res.simulation_result.termination_reason,
+        n_iterations=search_res.n_iterations,
+        n_evaluations=search_res.n_evaluations,
+        is_richardson_companion=spec.is_richardson_companion,
+        run_id=meta.run_id,
+    )
+
+
 def _execute_search_specs(
     config: ExperimentConfig,
     *,
@@ -1003,44 +1032,23 @@ def _execute_search_specs(
                     r_max_factor=spec.r_max_factor,
                 )
             circ_res = circ_cache[circ_key]
-            sim_res = circ_res.simulation_result
             meta = write_run(
                 spec.sub_experiment,
-                sim_res,
+                circ_res.simulation_result,
                 data_dir=data_dir,
                 git_commit=git_commit,
                 git_dirty=git_dirty,
             )
             metas.append(meta)
             search_records.append(
-                SearchRecord(
-                    sub_experiment=spec.sub_experiment,
-                    kind=spec.kind,
-                    scenario=meta.scenario,
-                    GM=meta.GM,
-                    r0=meta.r0,
-                    R_central=meta.R_central,
-                    integrator=meta.integrator,
-                    N=meta.N,
-                    dt_s=meta.dt_s,
-                    r_max_factor=spec.r_max_factor,
-                    r_max=meta.r_max,
+                _build_search_record(
+                    spec,
+                    circ_res,
+                    meta,
                     t_end_s=meta.t_end_s,
                     t_end_factor=None,
                     ref_periods=t_ref_val,
-                    k_bracket_low=spec.k_bracket[0],
-                    k_bracket_high=spec.k_bracket[1],
-                    tol=spec.tol,
-                    k_found=circ_res.k_found,
-                    k_low_final=circ_res.k_low,
-                    k_high_final=circ_res.k_high,
-                    bracket_width=circ_res.bracket_width,
                     objective_value=circ_res.objective_value,
-                    k_found_termination=sim_res.termination_reason,
-                    n_iterations=circ_res.n_iterations,
-                    n_evaluations=circ_res.n_evaluations,
-                    is_richardson_companion=spec.is_richardson_companion,
-                    run_id=meta.run_id,
                 )
             )
         else:
@@ -1065,56 +1073,35 @@ def _execute_search_specs(
                     t_end_factor=spec.t_end_factor,
                 )
             esc_res = esc_cache[esc_key]
-            sim_res = esc_res.simulation_result
             run_exp_id = f"{spec.sub_experiment}_rmax{_format_rmax_token(spec.r_max_factor)}"
             meta = write_run(
                 run_exp_id,
-                sim_res,
+                esc_res.simulation_result,
                 data_dir=data_dir,
                 git_commit=git_commit,
                 git_dirty=git_dirty,
             )
             metas.append(meta)
             search_records.append(
-                SearchRecord(
-                    sub_experiment=spec.sub_experiment,
-                    kind=spec.kind,
-                    scenario=meta.scenario,
-                    GM=meta.GM,
-                    r0=meta.r0,
-                    R_central=meta.R_central,
-                    integrator=meta.integrator,
-                    N=meta.N,
-                    dt_s=meta.dt_s,
-                    r_max_factor=spec.r_max_factor,
-                    r_max=meta.r_max,
+                _build_search_record(
+                    spec,
+                    esc_res,
+                    meta,
                     t_end_s=esc_res.t_end_s,
                     t_end_factor=esc_res.t_end_factor,
                     ref_periods=None,
-                    k_bracket_low=spec.k_bracket[0],
-                    k_bracket_high=spec.k_bracket[1],
-                    tol=spec.tol,
-                    k_found=esc_res.k_found,
-                    k_low_final=esc_res.k_low,
-                    k_high_final=esc_res.k_high,
-                    bracket_width=esc_res.bracket_width,
                     objective_value=None,
-                    k_found_termination=sim_res.termination_reason,
-                    n_iterations=esc_res.n_iterations,
-                    n_evaluations=esc_res.n_evaluations,
-                    is_richardson_companion=spec.is_richardson_companion,
-                    run_id=meta.run_id,
                 )
             )
 
-    batch = build_search_batch(
+    search_results = build_search_results(
         config.id,
         config.description,
         search_records,
         git_commit=git_commit,
         git_dirty=git_dirty,
     )
-    write_search_batch(batch, data_dir=data_dir)
+    write_search_results(search_results, data_dir=data_dir)
     return metas
 
 

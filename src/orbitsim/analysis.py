@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import NamedTuple, TextIO
 
 import numpy as np
 import numpy.typing as npt
@@ -30,8 +31,8 @@ from orbitsim.io import (
     format_k_token,
     list_runs,
     read_run,
-    read_search_batch,
-    search_batch_path,
+    read_search_results,
+    search_results_path,
 )
 from orbitsim.kepler import analytic_states, conic_radius
 from orbitsim.physics import (
@@ -2011,35 +2012,19 @@ def analyze_e2d(*, data_dir: Path | str = Path("data")) -> E2dAnalysisResult:
     )
 
 
-def _e3a_calibration_note(
-    *,
-    e_ok: bool,
-    inv_a_rel_err: float,
-    rp_rel_err: float,
-    ra_rel_err: float | None,
-    T_rel_err: float | None,
-    eps_rel_err: float,
-) -> str:
-    exceeded: list[str] = []
-    if not e_ok:
-        exceeded.append("e")
-    if abs(inv_a_rel_err) >= E3A_RESIDUAL_TARGET:
-        exceeded.append("1/a")
-    if abs(rp_rel_err) >= E3A_RESIDUAL_TARGET:
-        exceeded.append("r_p")
-    if ra_rel_err is not None and abs(ra_rel_err) >= E3A_RESIDUAL_TARGET:
-        exceeded.append("r_a")
-    if T_rel_err is not None and abs(T_rel_err) >= E3A_RESIDUAL_TARGET:
-        exceeded.append("T_orbit")
-    if abs(eps_rel_err) >= E3A_RESIDUAL_TARGET:
-        exceeded.append("eps")
+def _e3a_calibration_note(checks: Sequence[tuple[str, float | None]]) -> str:
+    exceeded = [
+        name
+        for name, err in checks
+        if err is not None and abs(err) >= E3A_RESIDUAL_TARGET
+    ]
     if not exceeded:
         return ""
     return f"deviasi residual melampaui target 1e-3 pada: {', '.join(exceeded)}"
 
 
 def _write_e3a_analytic_curves(
-    fh: object,
+    fh: TextIO,
     raw_runs: list[RawRun],
 ) -> None:
     # Emit kurva teori mulus per skenario unik dengan cabang terikat berhenti sebelum sqrt(2)
@@ -2114,7 +2099,7 @@ def _write_e3a_analytic_curves(
                 "",
                 meta0.git_commit,
             )
-            fh.write(",".join(row) + "\n")  # type: ignore[attr-defined]
+            fh.write(",".join(row) + "\n")
 
 
 def analyze_e3a(*, data_dir: Path | str = Path("data")) -> E3aAnalysisResult:
@@ -2216,19 +2201,19 @@ def analyze_e3a(*, data_dir: Path | str = Path("data")) -> E3aAnalysisResult:
                 rel_candidates.append(t_rel_err)
 
             max_abs_rel = max(abs(val) for val in rel_candidates)
-            e_ok = (
-                abs(e_residual) < E3A_RESIDUAL_TARGET
-                if e_rel_err is None
-                else abs(e_rel_err) < E3A_RESIDUAL_TARGET
+            e_err_for_target = e_residual if e_rel_err is None else e_rel_err
+            meets_target = (abs(e_err_for_target) < E3A_RESIDUAL_TARGET) and (
+                max_abs_rel < E3A_RESIDUAL_TARGET
             )
-            meets_target = e_ok and (max_abs_rel < E3A_RESIDUAL_TARGET)
             calibration_note = _e3a_calibration_note(
-                e_ok=e_ok,
-                inv_a_rel_err=inv_a_rel_err,
-                rp_rel_err=rp_rel_err,
-                ra_rel_err=ra_rel_err,
-                T_rel_err=t_rel_err,
-                eps_rel_err=eps_rel_err,
+                (
+                    ("e", e_err_for_target),
+                    ("1/a", inv_a_rel_err),
+                    ("r_p", rp_rel_err),
+                    ("r_a", ra_rel_err),
+                    ("T_orbit", t_rel_err),
+                    ("eps", eps_rel_err),
+                )
             )
 
             row = (
@@ -2332,26 +2317,35 @@ def analyze_e3a(*, data_dir: Path | str = Path("data")) -> E3aAnalysisResult:
     )
 
 
+class _RichardsonKey(NamedTuple):
+    sub_experiment: str
+    kind: SearchKind
+    scenario: str
+    integrator: IntegratorName
+    r_max_token: str
+    N: int
+
+
 def analyze_e3b(*, data_dir: Path | str = Path("data")) -> E3bAnalysisResult:
     """Analisis hasil pencarian kondisi awal numerik (E3b) dan tulis data turunan F8.csv."""
     root = Path(data_dir)
-    batch = read_search_batch(search_batch_path("e3b", data_dir=root))
+    search_results = read_search_results(search_results_path("e3b", data_dir=root))
 
-    lookup: dict[tuple[str, SearchKind, str, IntegratorName, str, int], float] = {}
+    k_found_by_key: dict[_RichardsonKey, float] = {}
     r0_by_sub_scen: dict[tuple[str, str], float] = {}
-    for rec in batch.records:
-        key = (
-            rec.sub_experiment,
-            rec.kind,
-            rec.scenario,
-            rec.integrator,
-            format_k_token(rec.r_max_factor),
-            rec.N,
+    for rec in search_results.records:
+        key = _RichardsonKey(
+            sub_experiment=rec.sub_experiment,
+            kind=rec.kind,
+            scenario=rec.scenario,
+            integrator=rec.integrator,
+            r_max_token=format_k_token(rec.r_max_factor),
+            N=rec.N,
         )
-        lookup[key] = rec.k_found
+        k_found_by_key[key] = rec.k_found
         r0_by_sub_scen[(rec.sub_experiment, rec.scenario)] = rec.r0
 
-    primary_records = [rec for rec in batch.records if not rec.is_richardson_companion]
+    primary_records = [rec for rec in search_results.records if not rec.is_richardson_companion]
     primary_records.sort(
         key=lambda r: (
             r.sub_experiment,
@@ -2382,21 +2376,21 @@ def analyze_e3b(*, data_dir: Path | str = Path("data")) -> E3bAnalysisResult:
             total_error = rec.k_found - k_true
             abs_total_error = abs(total_error)
 
-            base_key = (
-                rec.sub_experiment,
-                rec.kind,
-                rec.scenario,
-                rec.integrator,
-                format_k_token(rec.r_max_factor),
-            )
+            rmax_tok = format_k_token(rec.r_max_factor)
             u_richardson: float | None = None
             richardson_pair_n: int | None = None
-            if (*base_key, 2 * rec.N) in lookup:
+            double_key = _RichardsonKey(
+                rec.sub_experiment, rec.kind, rec.scenario, rec.integrator, rmax_tok, 2 * rec.N
+            )
+            half_key = _RichardsonKey(
+                rec.sub_experiment, rec.kind, rec.scenario, rec.integrator, rmax_tok, rec.N // 2
+            )
+            if double_key in k_found_by_key:
                 richardson_pair_n = 2 * rec.N
-                u_richardson = abs(rec.k_found - lookup[(*base_key, richardson_pair_n)])
-            elif rec.N % 2 == 0 and (*base_key, rec.N // 2) in lookup:
+                u_richardson = abs(rec.k_found - k_found_by_key[double_key])
+            elif rec.N % 2 == 0 and half_key in k_found_by_key:
                 richardson_pair_n = rec.N // 2
-                u_richardson = abs(lookup[(*base_key, richardson_pair_n)] - rec.k_found)
+                u_richardson = abs(k_found_by_key[half_key] - rec.k_found)
 
             row = (
                 "search",
@@ -2425,7 +2419,7 @@ def analyze_e3b(*, data_dir: Path | str = Path("data")) -> E3bAnalysisResult:
                 str(rec.n_iterations),
                 str(rec.n_evaluations),
                 rec.run_id,
-                batch.git_commit,
+                search_results.git_commit,
             )
             fh.write(",".join(row) + "\n")
 
@@ -2504,7 +2498,7 @@ def analyze_e3b(*, data_dir: Path | str = Path("data")) -> E3bAnalysisResult:
                     "",
                     "",
                     "",
-                    batch.git_commit,
+                    search_results.git_commit,
                 )
                 fh.write(",".join(curve_row) + "\n")
 
@@ -2597,7 +2591,7 @@ def analyze_experiment(
             if exp_id == "e2b":
                 has_data = _has_e2b_inputs(root)
             elif exp_id == "e3b":
-                has_data = search_batch_path("e3b", data_dir=root).is_file()
+                has_data = search_results_path("e3b", data_dir=root).is_file()
             else:
                 has_data = bool(list_runs(data_dir=root, experiment=exp_id))
             if has_data:

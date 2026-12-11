@@ -129,7 +129,7 @@ class SearchRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class SearchBatch:
+class SearchResults:
     """Kumpulan rekaman pencarian numerik mentah untuk satu eksperimen beserta provenance git."""
 
     experiment: str
@@ -226,6 +226,30 @@ def get_git_provenance(repo_dir: Path | str | None = None) -> tuple[str, bool]:
     return ("unknown", False)
 
 
+def _resolve_git_provenance(
+    git_commit: str | None,
+    git_dirty: bool | None,
+    created_at: str | None,
+) -> tuple[str, bool, str]:
+    if git_commit is None or git_dirty is None:
+        detected_commit, detected_dirty = get_git_provenance()
+        commit_val = detected_commit if git_commit is None else git_commit
+        dirty_val = detected_dirty if git_dirty is None else git_dirty
+    else:
+        commit_val = git_commit
+        dirty_val = git_dirty
+
+    if not isinstance(commit_val, str) or not commit_val.strip():
+        raise ValueError("git_commit tidak boleh kosong.")
+
+    timestamp = (
+        datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        if created_at is None
+        else created_at
+    )
+    return commit_val, bool(dirty_val), timestamp
+
+
 def build_run_metadata(
     experiment: str,
     result: SimulationResult,
@@ -243,22 +267,8 @@ def build_run_metadata(
         integrator=result.integrator,
         N=result.N,
     )
-
-    if git_commit is None or git_dirty is None:
-        detected_commit, detected_dirty = get_git_provenance()
-        commit_val = detected_commit if git_commit is None else git_commit
-        dirty_val = detected_dirty if git_dirty is None else git_dirty
-    else:
-        commit_val = git_commit
-        dirty_val = git_dirty
-
-    if not isinstance(commit_val, str) or not commit_val.strip():
-        raise ValueError("git_commit tidak boleh kosong.")
-
-    timestamp = (
-        datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        if created_at is None
-        else created_at
+    commit_val, dirty_val, timestamp = _resolve_git_provenance(
+        git_commit, git_dirty, created_at
     )
 
     analytic = AnalyticMetadata(
@@ -563,7 +573,7 @@ def read_run(run_dir: Path | str) -> RawRun:
     return RawRun(metadata=metadata, t=t, x=x, y=y, vx=vx, vy=vy)
 
 
-def search_batch_path(
+def search_results_path(
     experiment: str,
     *,
     data_dir: Path | str = Path("data"),
@@ -710,8 +720,8 @@ def _parse_search_record_dict(raw: object, source: Path, index: int) -> SearchRe
     )
 
 
-def _parse_search_batch_dict(raw: object, source: Path) -> SearchBatch:
-    label = f"search_batch ({source})"
+def _parse_search_results_dict(raw: object, source: Path) -> SearchResults:
+    label = f"search_results ({source})"
     root = _require_mapping(raw, label)
     experiment = _validate_token("experiment", _require_str(root, "experiment", label))
     description = _require_str(root, "description", label)
@@ -726,7 +736,7 @@ def _parse_search_batch_dict(raw: object, source: Path) -> SearchBatch:
         _parse_search_record_dict(entry, source, idx) for idx, entry in enumerate(raw_records)
     )
 
-    return SearchBatch(
+    return SearchResults(
         experiment=experiment,
         description=description,
         records=parsed_records,
@@ -737,7 +747,7 @@ def _parse_search_batch_dict(raw: object, source: Path) -> SearchBatch:
     )
 
 
-def build_search_batch(
+def build_search_results(
     experiment: str,
     description: str,
     records: Sequence[SearchRecord],
@@ -745,65 +755,55 @@ def build_search_batch(
     git_commit: str | None = None,
     git_dirty: bool | None = None,
     created_at: str | None = None,
-) -> SearchBatch:
-    """Susun SearchBatch tervalidasi beserta metadata provenance git."""
-    if git_commit is None or git_dirty is None:
-        detected_commit, detected_dirty = get_git_provenance()
-        commit_val = detected_commit if git_commit is None else git_commit
-        dirty_val = detected_dirty if git_dirty is None else git_dirty
-    else:
-        commit_val = git_commit
-        dirty_val = git_dirty
-
-    timestamp = (
-        datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        if created_at is None
-        else created_at
+) -> SearchResults:
+    """Susun SearchResults tervalidasi beserta metadata provenance git."""
+    commit_val, dirty_val, timestamp = _resolve_git_provenance(
+        git_commit, git_dirty, created_at
     )
     payload: dict[str, object] = {
         "experiment": experiment,
         "description": description,
         "records": [asdict(rec) for rec in records],
         "git_commit": commit_val,
-        "git_dirty": bool(dirty_val),
+        "git_dirty": dirty_val,
         "created_at": timestamp,
         "orbitsim_version": __version__,
     }
-    return _parse_search_batch_dict(payload, Path("<memory>"))
+    return _parse_search_results_dict(payload, Path("<memory>"))
 
 
-def write_search_batch(
-    batch: SearchBatch,
+def write_search_results(
+    results: SearchResults,
     *,
     data_dir: Path | str = Path("data"),
 ) -> Path:
     """Tulis kumpulan hasil pencarian numerik mentah ke data_dir/runs/<exp>__searches.json."""
-    out_path = search_batch_path(batch.experiment, data_dir=data_dir)
-    payload = asdict(batch)
-    validated = _parse_search_batch_dict(payload, out_path)
+    out_path = search_results_path(results.experiment, data_dir=data_dir)
+    payload = asdict(results)
+    validated = _parse_search_results_dict(payload, out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(asdict(validated), indent=2, allow_nan=False) + "\n"
     out_path.write_text(text, encoding="utf-8")
     return out_path
 
 
-def read_search_batch(batch_path: Path | str) -> SearchBatch:
+def read_search_results(results_path: Path | str) -> SearchResults:
     """Baca dan validasi berkas hasil pencarian mentah (*__searches.json) dari disk."""
-    path = Path(batch_path)
+    path = Path(results_path)
     if not path.is_file():
         raise FileNotFoundError(f"Berkas hasil pencarian tidak ditemukan: {path}")
     raw: object = json.loads(path.read_text(encoding="utf-8"))
-    return _parse_search_batch_dict(raw, path)
+    return _parse_search_results_dict(raw, path)
 
 
-def list_search_batches(
+def list_search_results(
     *,
     data_dir: Path | str = Path("data"),
     experiment: str | None = None,
 ) -> list[Path]:
     """Daftarkan seluruh berkas hasil pencarian mentah (*__searches.json) di data_dir/runs."""
     if experiment is not None:
-        candidate = search_batch_path(experiment, data_dir=data_dir)
+        candidate = search_results_path(experiment, data_dir=data_dir)
         return [candidate] if candidate.is_file() else []
 
     runs_dir = Path(data_dir) / RUNS_SUBDIR
@@ -847,7 +847,7 @@ def package_raw_dataset(
 ) -> Path:
     """Kemas seluruh data mentah di data_dir/runs ke arsip zip siap rilis GitHub."""
     run_dirs = list_runs(data_dir=data_dir)
-    search_files = list_search_batches(data_dir=data_dir)
+    search_files = list_search_results(data_dir=data_dir)
     if not run_dirs and not search_files:
         raise FileNotFoundError(
             f"Tidak ada data mentah run ditemukan di {Path(data_dir) / RUNS_SUBDIR}."
@@ -866,7 +866,7 @@ def package_raw_dataset(
                 zf.write(src, arcname=arcname)
         for search_file in search_files:
             # Validasi berkas pencarian mentah sebelum dikemas
-            read_search_batch(search_file)
+            read_search_results(search_file)
             arcname = f"data/{RUNS_SUBDIR}/{search_file.name}"
             zf.write(search_file, arcname=arcname)
 
@@ -883,21 +883,21 @@ __all__ = [
     "AnalyticMetadata",
     "RawRun",
     "RunMetadata",
-    "SearchBatch",
     "SearchKind",
     "SearchRecord",
+    "SearchResults",
     "TerminationReason",
     "build_run_metadata",
-    "build_search_batch",
+    "build_search_results",
     "format_k_token",
     "get_git_provenance",
     "list_runs",
-    "list_search_batches",
+    "list_search_results",
     "make_run_id",
     "package_raw_dataset",
     "read_run",
-    "read_search_batch",
-    "search_batch_path",
+    "read_search_results",
+    "search_results_path",
     "write_run",
-    "write_search_batch",
+    "write_search_results",
 ]

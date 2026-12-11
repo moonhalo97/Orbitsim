@@ -48,7 +48,7 @@ from orbitsim.analysis import (
 from orbitsim.constants import SUN_EARTH
 from orbitsim.experiment import run_experiment
 from orbitsim.initial_conditions import escape_k_threshold, make_initial_condition
-from orbitsim.io import TRAJECTORY_FILENAME, search_batch_path
+from orbitsim.io import TRAJECTORY_FILENAME, search_results_path
 
 EXPERIMENTS_DIR = Path(__file__).resolve().parents[1] / "experiments"
 
@@ -890,13 +890,13 @@ searches:
         assert s.u_richardson is not None and s.u_richardson > 0.0
 
     # Pastikan analyze_e3b membaca berkas JSON pencarian di disk saja
-    batch_file = search_batch_path("e3b", data_dir=data_dir)
-    raw_text = batch_file.read_text(encoding="utf-8")
+    results_file = search_results_path("e3b", data_dir=data_dir)
+    raw_text = results_file.read_text(encoding="utf-8")
     tampered_text = raw_text.replace(
         f'"k_found": {e3b_1[0].k_num}', f'"k_found": {e3b_1[0].k_num + 0.01}'
     )
     assert tampered_text != raw_text
-    batch_file.write_text(tampered_text, encoding="utf-8")
+    results_file.write_text(tampered_text, encoding="utf-8")
     re_res = analyze_e3b(data_dir=data_dir)
     assert re_res.by_sub_experiment()["e3b_1"][0].k_num == pytest.approx(
         e3b_1[0].k_num + 0.01, rel=1e-12

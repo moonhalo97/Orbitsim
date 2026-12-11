@@ -29,9 +29,9 @@ from orbitsim.initial_conditions import escape_k_threshold, make_initial_conditi
 from orbitsim.io import (
     METADATA_FILENAME,
     TRAJECTORY_FILENAME,
-    list_search_batches,
+    list_search_results,
     read_run,
-    read_search_batch,
+    read_search_results,
 )
 
 EXPERIMENTS_DIR = Path(__file__).resolve().parents[1] / "experiments"
@@ -533,14 +533,14 @@ searches:
     metas = run_experiment(cfg_path, data_dir=data_dir)
     assert len(metas) == 8
 
-    batches = list_search_batches(data_dir=data_dir)
-    assert batches == [data_dir / "runs" / "e3b__searches.json"]
-    batch = read_search_batch(batches[0])
-    assert batch.experiment == "e3b"
-    assert len(batch.records) == 8
+    result_files = list_search_results(data_dir=data_dir)
+    assert result_files == [data_dir / "runs" / "e3b__searches.json"]
+    search_results = read_search_results(result_files[0])
+    assert search_results.experiment == "e3b"
+    assert len(search_results.records) == 8
 
     meta_by_id = {m.run_id: m for m in metas}
-    for rec in batch.records:
+    for rec in search_results.records:
         assert rec.run_id in meta_by_id
         raw = read_run(data_dir / "runs" / rec.run_id)
         assert raw.metadata == meta_by_id[rec.run_id]
