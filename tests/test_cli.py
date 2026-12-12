@@ -623,3 +623,126 @@ t_end: {orbits: 1}
     assert proc_plot.returncode == 0
     assert (figs_dir / "F9_poster.pdf").is_file()
     assert (figs_dir / "F9_poster.png").is_file()
+
+
+def test_cli_parser_animate_and_all() -> None:
+    parser = build_parser()
+    args_anim = parser.parse_args(["animate", "gallery"])
+    assert args_anim.command == "animate"
+    assert args_anim.clip == "gallery"
+    assert args_anim.fmt == "auto"
+    assert args_anim.frames == 300
+    assert args_anim.animations_dir == Path("animations")
+
+    args_anim_custom = parser.parse_args(
+        ["animate", "all", "--frames", "5", "--format", "gif", "--animations-dir", "/tmp/a"]
+    )
+    assert args_anim_custom.frames == 5
+    assert args_anim_custom.fmt == "gif"
+    assert args_anim_custom.animations_dir == Path("/tmp/a")
+
+    args_all = parser.parse_args(["all", "--experiments-dir", "/tmp/x", "-o", "/tmp/o.zip"])
+    assert args_all.command == "all"
+    assert args_all.experiments_dir == Path("/tmp/x")
+    assert args_all.output == Path("/tmp/o.zip")
+
+
+def test_cli_smoke_animate_and_all_with_minimal_config(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    exp_dir = tmp_path / "experiments"
+    exp_dir.mkdir()
+    (exp_dir / "e1a.yaml").write_text(
+        """\
+id: e1a
+description: Smoke E1a
+integrator: verlet
+N: 20
+r_max_factor: 50
+runs:
+  - scenario: sun_earth
+    k: [0.7, 1.0, 1.2]
+    t_end: {orbits: 1}
+  - scenario: sun_earth
+    k: [sqrt2, 1.6]
+    t_end: {ref_periods: 1}
+""",
+        encoding="utf-8",
+    )
+    (exp_dir / "e1b.yaml").write_text(
+        """\
+id: e1b
+description: Smoke E1b
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: 100
+t_end: {orbits: 2}
+r_max_factor: 50
+""",
+        encoding="utf-8",
+    )
+    data_dir = tmp_path / "data"
+    anim_dir = tmp_path / "anim"
+    zip_path = tmp_path / "out" / "dataset.zip"
+
+    assert (
+        main(
+            [
+                "all",
+                "--experiments-dir",
+                str(exp_dir),
+                "--data-dir",
+                str(data_dir),
+                "--figures-dir",
+                str(tmp_path / "figs"),
+                "--animations-dir",
+                str(anim_dir),
+                "--frames",
+                "3",
+                "--format",
+                "gif",
+                "-o",
+                str(zip_path),
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "Reproduksi penuh selesai" in out
+    assert (anim_dir / "gallery.gif").stat().st_size > 0
+    assert (anim_dir / "euler_vs_verlet.gif").stat().st_size > 0
+    assert zip_path.is_file()
+    assert (data_dir / DERIVED_SUBDIR / "summary.json").is_file()
+
+    other = tmp_path / "anim2"
+    assert (
+        main(
+            [
+                "animate",
+                "gallery",
+                "--data-dir",
+                str(data_dir),
+                "--animations-dir",
+                str(other),
+                "--frames",
+                "2",
+                "--format",
+                "gif",
+            ]
+        )
+        == 0
+    )
+    assert (other / "gallery.gif").stat().st_size > 0
+
+
+def test_cli_animate_missing_data_returns_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = main(
+        ["animate", "gallery", "--data-dir", str(tmp_path / "none"), "--format", "gif"]
+    )
+    assert code == 1
+    assert "Galat" in capsys.readouterr().err
