@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     plot_parser.add_argument(
         "figure",
         type=str,
-        help="ID grafik yang digambar (F1..F5, direncanakan F1..F10) atau 'all'.",
+        help="ID grafik yang digambar (F1..F10) atau 'all'.",
     )
     plot_parser.add_argument(
         "--poster",
