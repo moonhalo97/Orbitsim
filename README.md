@@ -76,7 +76,7 @@ flowchart LR
 ### 1. Local Installation
 
 ```bash
-git clone [https://github.com/moonhalo97/Orbitsim.git](https://github.com/moonhalo97/Orbitsim.git)
+git clone https://github.com/moonhalo97/Orbitsim.git
 cd Orbitsim
 
 python3 -m venv .venv
@@ -124,7 +124,7 @@ orbitsim all
 The Google Colab environment already includes Python `>= 3.11` and `ffmpeg`. Run the following cell:
 
 ```python
-!git clone [https://github.com/moonhalo97/Orbitsim.git](https://github.com/moonhalo97/Orbitsim.git)
+!git clone https://github.com/moonhalo97/Orbitsim.git
 %cd Orbitsim
 !pip install -q -e .
 
