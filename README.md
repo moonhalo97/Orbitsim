@@ -2,9 +2,9 @@
 
 **Basic Physics Project 09: *Computational Planetary System***
 
-[[https://github.com/moonhalo97/Orbitsim/actions/workflows/test.yml/badge.svg]](https://github.com/moonhalo97/Orbitsim/actions/workflows/test.yml)
-[https://img.shields.io/badge/python-%3E%3D3.11-blue]
-[[https://img.shields.io/badge/license-Apache--2.0-green]](LICENSE)
+[![Tests](https://github.com/moonhalo97/Orbitsim/actions/workflows/test.yml/badge.svg)](https://github.com/moonhalo97/Orbitsim/actions/workflows/test.yml)
+![Python >= 3.11](https://img.shields.io/badge/python-%3E%3D3.11-blue)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
 `orbitsim` is a Python (`>= 3.11`) package and CLI for simulating the 2D motion of a **test body** in the gravitational field of a single **central body** fixed at the origin, and quantitatively validating its numerical accuracy against **analytical benchmarks** of Kepler's equation, conservation of physical quantities, and Kepler's Laws I–III. All technical terminology follows [`GLOSSARY.md`](GLOSSARY.md).
 
