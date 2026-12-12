@@ -324,7 +324,7 @@ r_max_factor: 50
     assert (data_dir / DERIVED_SUBDIR / "summary.md").is_file()
 
 
-def test_cli_smoke_plot_f1_to_f5_and_all_without_runs_dir(
+def test_cli_smoke_plot_f1_to_f10_and_all_without_runs_dir(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -384,13 +384,89 @@ t_end: {orbits: 1}
 r_max_factor: 50
 output_stride: 1
 """,
+        "e2d": """\
+id: e2d
+description: CLI plot smoke E2d
+integrator: verlet
+N: [20, 40]
+t_end: {orbits: 2}
+r_max_factor: 50
+runs:
+  - scenario: sun_earth
+    k: [0.8, 1.0, 1.2]
+  - scenario: earth_leo
+    k: [1.0, 1.1, 1.2]
+""",
+        "e3a": """\
+id: e3a
+description: CLI plot smoke E3a
+integrator: verlet
+N: 40
+r_max_factor: 15
+runs:
+  - scenario: sun_earth
+    k: [0.7, 1.0, 1.2]
+    t_end: {orbits: 2}
+  - scenario: sun_earth
+    k: [sqrt2, 1.5]
+    t_end: {ref_periods: 10}
+""",
+        "e3b": """\
+id: e3b
+description: CLI plot smoke E3b
+scenario: sun_earth
+integrator: verlet
+searches:
+  - id: e3b_1
+    kind: circular
+    N: [30, 60]
+    k_bracket: [0.9, 1.1]
+    tol: 1.0e-4
+    t_end: {ref_periods: 2}
+    r_max_factor: 50
+  - id: e3b_2
+    kind: escape_threshold
+    N: [30, 60]
+    r_max_factor: 15
+    k_bracket: [1.2, 1.5]
+    tol: 1.0e-4
+    t_end_factor: 1.2
+  - id: e3b_3
+    kind: escape_threshold
+    N: 40
+    richardson_N: 20
+    r_max_factor: [10, 20]
+    k_bracket: [1.2, 1.5]
+    tol: 1.0e-4
+    t_end_factor: 1.2
+""",
+        "e3c": """\
+id: e3c
+description: CLI plot smoke E3c
+scenario: sun_earth
+k: 1.2
+integrators: [euler, euler_cromer, verlet, rk4]
+N: [25, 50, 100, 200]
+t_end: {orbits: 1}
+r_max_factor: 50
+""",
+        "e3d": """\
+id: e3d
+description: CLI plot smoke E3d
+scenario: sun_earth
+k: 1.6
+integrators: [euler, euler_cromer, verlet, rk4]
+N: [25, 50, 100, 200, 400]
+t_end: {ref_periods: 2}
+r_max_factor: 50
+""",
     }
     data_dir = tmp_path / "data"
     for exp_id, text in cfgs.items():
         cfg = tmp_path / f"{exp_id}_plot_cli.yaml"
         cfg.write_text(text, encoding="utf-8")
         assert main(["run", str(cfg), "--data-dir", str(data_dir)]) == 0
-    for exp_id in ("e1a", "e1b", "e2a", "e2b", "e2c"):
+    for exp_id in ("e1a", "e1b", "e2a", "e2b", "e2c", "e2d", "e3a", "e3b", "e3c", "e3d"):
         assert main(["analyze", exp_id, "--data-dir", str(data_dir)]) == 0
 
     # Isolasi ADR 0003: hapus seluruh data mentah sebelum menjalankan CLI plot
@@ -401,20 +477,37 @@ output_stride: 1
     figures_dir = tmp_path / "figures"
     capsys.readouterr()
 
-    for fig_id in ("F1", "F2", "F3", "F4", "F5"):
-        assert main(
-            [
-                "plot",
-                fig_id,
-                "--derived-dir",
-                str(derived_dir),
-                "--figures-dir",
-                str(figures_dir),
-            ]
-        ) == 0
-        out = capsys.readouterr().out
-        assert f"{fig_id}.pdf" in out
-        assert f"{fig_id}.png" in out
+    all_fig_ids = ("F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10")
+    assert main(
+        [
+            "plot",
+            "F6",
+            "--derived-dir",
+            str(derived_dir),
+            "--figures-dir",
+            str(tmp_path / "single_fig"),
+        ]
+    ) == 0
+    out_single = capsys.readouterr().out
+    assert "F6.pdf" in out_single
+    assert "F6.png" in out_single
+    assert (tmp_path / "single_fig" / "F6.pdf").is_file()
+    assert (tmp_path / "single_fig" / "F6.png").is_file()
+
+    assert main(
+        [
+            "plot",
+            "all",
+            "--derived-dir",
+            str(derived_dir),
+            "--figures-dir",
+            str(figures_dir),
+        ]
+    ) == 0
+    out_report = capsys.readouterr().out
+    for fig_id in all_fig_ids:
+        assert f"{fig_id}.pdf" in out_report
+        assert f"{fig_id}.png" in out_report
         assert (figures_dir / f"{fig_id}.pdf").is_file()
         assert (figures_dir / f"{fig_id}.png").is_file()
 
@@ -431,7 +524,7 @@ output_stride: 1
     ) == 0
     out_poster = capsys.readouterr().out
     assert "poster" in out_poster.lower()
-    for fig_id in ("F1", "F2", "F3", "F4", "F5"):
+    for fig_id in all_fig_ids:
         assert (figures_dir / f"{fig_id}_poster.pdf").is_file()
         assert (figures_dir / f"{fig_id}_poster.png").is_file()
 
@@ -446,6 +539,7 @@ def test_cli_returns_nonzero_on_error_cases(
     assert main(["package", "--data-dir", str(tmp_path), "--output", str(tmp_path / "x.zip")]) == 1
     assert main(["plot", "F99", "--derived-dir", str(tmp_path), "--figures-dir", str(tmp_path)]) == 1
     assert main(["plot", "F6", "--derived-dir", str(tmp_path), "--figures-dir", str(tmp_path)]) == 1
+    assert main(["plot", "F10", "--derived-dir", str(tmp_path), "--figures-dir", str(tmp_path)]) == 1
     assert main(["plot", "all", "--derived-dir", str(tmp_path), "--figures-dir", str(tmp_path)]) == 1
 
     captured = capsys.readouterr()
@@ -479,12 +573,12 @@ def test_cli_subprocess_module_and_console_script_help(tmp_path: Path) -> None:
     cfg = tmp_path / "mini.yaml"
     cfg.write_text(
         """\
-id: e1a
+id: e3c
 description: Subprocess wiring smoke test
 scenario: sun_earth
-k: 1.0
+k: 1.2
 integrator: verlet
-N: 10
+N: [25, 50, 100]
 t_end: {orbits: 1}
 """,
         encoding="utf-8",
@@ -497,10 +591,10 @@ t_end: {orbits: 1}
         check=False,
     )
     assert proc_run.returncode == 0
-    assert (data_dir / RUNS_SUBDIR / "e1a__sun_earth__k1.0__verlet__N10").is_dir()
+    assert (data_dir / RUNS_SUBDIR / "e3c__sun_earth__k1.2__verlet__N100").is_dir()
 
     proc_analyze = subprocess.run(
-        [sys.executable, "-m", "orbitsim", "analyze", "e1a", "--data-dir", str(data_dir)],
+        [sys.executable, "-m", "orbitsim", "analyze", "e3c", "--data-dir", str(data_dir)],
         capture_output=True,
         text=True,
         check=False,
@@ -515,7 +609,7 @@ t_end: {orbits: 1}
             "-m",
             "orbitsim",
             "plot",
-            "F1",
+            "F9",
             "--poster",
             "--derived-dir",
             str(data_dir / DERIVED_SUBDIR),
@@ -527,5 +621,5 @@ t_end: {orbits: 1}
         check=False,
     )
     assert proc_plot.returncode == 0
-    assert (figs_dir / "F1_poster.pdf").is_file()
-    assert (figs_dir / "F1_poster.png").is_file()
+    assert (figs_dir / "F9_poster.pdf").is_file()
+    assert (figs_dir / "F9_poster.png").is_file()
