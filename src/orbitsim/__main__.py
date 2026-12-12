@@ -9,13 +9,25 @@ from pathlib import Path
 from typing import cast
 
 from orbitsim.analysis import analyze_experiment
+from orbitsim.animate import (
+    ANIMATION_FORMATS,
+    CLIP_NAMES,
+    DEFAULT_ANIMATIONS_DIR,
+    DEFAULT_FPS,
+    DEFAULT_FRAMES,
+    animate_clips,
+)
 from orbitsim.experiment import run_experiment
 from orbitsim.io import package_raw_dataset
-from orbitsim.plotting import DEFAULT_DERIVED_DIR, DEFAULT_FIGURES_DIR, plot_figures
+from orbitsim.plotting import (
+    DEFAULT_DERIVED_DIR,
+    DEFAULT_FIGURES_DIR,
+    plot_figures,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Bangun parser argumen CLI untuk subperintah run, analyze, plot, dan package."""
+    """Bangun parser argumen CLI untuk subperintah run, analyze, plot, package, animate, dan all."""
     parser = argparse.ArgumentParser(
         prog="orbitsim",
         description="Pipeline simulasi orbit gaya sentral 2D dan analisis validasi Kepler.",
@@ -102,7 +114,139 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path berkas arsip zip keluaran (bawaan: dataset.zip).",
     )
 
+    animate_parser = subparsers.add_parser(
+        "animate",
+        help="Render klip animasi MP4 (cadangan GIF) dari data mentah E1a/E1b.",
+    )
+    animate_parser.add_argument(
+        "clip",
+        type=str,
+        help="Klip yang dirender: gallery, euler_vs_verlet, atau 'all'.",
+    )
+    _add_animation_options(animate_parser)
+    animate_parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path("data"),
+        help="Direktori akar data (bawaan: data).",
+    )
+
+    all_parser = subparsers.add_parser(
+        "all",
+        help="Reproduksi penuh dari nol: run, analyze, plot (laporan & poster), animate, package.",
+    )
+    all_parser.add_argument(
+        "--experiments-dir",
+        type=Path,
+        default=Path("experiments"),
+        help="Direktori konfigurasi eksperimen YAML (bawaan: experiments).",
+    )
+    all_parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=Path("data"),
+        help="Direktori akar data (bawaan: data).",
+    )
+    all_parser.add_argument(
+        "--figures-dir",
+        type=Path,
+        default=DEFAULT_FIGURES_DIR,
+        help="Direktori keluaran grafik (bawaan: figures).",
+    )
+    all_parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=Path("dataset.zip"),
+        help="Path arsip zip data mentah (bawaan: dataset.zip).",
+    )
+    _add_animation_options(all_parser)
+
     return parser
+
+
+def _add_animation_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--frames",
+        type=int,
+        default=DEFAULT_FRAMES,
+        help=f"Jumlah frame per klip (bawaan: {DEFAULT_FRAMES}).",
+    )
+    parser.add_argument(
+        "--fps",
+        type=int,
+        default=DEFAULT_FPS,
+        help=f"Frame per detik (bawaan: {DEFAULT_FPS}).",
+    )
+    parser.add_argument(
+        "--format",
+        dest="fmt",
+        choices=ANIMATION_FORMATS,
+        default="auto",
+        help="Format keluaran: auto (MP4 bila ffmpeg ada, jika tidak GIF), mp4, atau gif.",
+    )
+    parser.add_argument(
+        "--animations-dir",
+        type=Path,
+        default=DEFAULT_ANIMATIONS_DIR,
+        help="Direktori keluaran klip animasi (bawaan: animations).",
+    )
+
+
+def _run_animate(args: argparse.Namespace, data_dir: Path) -> None:
+    clips = animate_clips(
+        cast(str, args.clip),
+        data_dir=data_dir,
+        output_dir=cast(Path, args.animations_dir),
+        n_frames=cast(int, args.frames),
+        fps=cast(int, args.fps),
+        fmt=cast(str, args.fmt),
+    )
+    outputs = ", ".join(str(c.path) for c in clips)
+    note = " (ffmpeg tidak tersedia, memakai GIF)" if any(c.used_fallback for c in clips) else ""
+    print(f"Selesai merender {len(clips)} klip animasi{note} -> {outputs}.")
+
+
+def _verify_all_artifacts(
+    data_dir: Path, plotted: Sequence[Path], animations_dir: Path, out_zip: Path
+) -> None:
+    """Pastikan seluruh artefak akhir reproduksi penuh ada dan tidak kosong."""
+    expected = [out_zip]
+    expected += [data_dir / "derived" / name for name in ("summary.json", "summary.md")]
+    expected += list(plotted)
+    for clip in CLIP_NAMES:
+        expected.append(next(iter(animations_dir.glob(f"{clip}.*")), animations_dir / clip))
+    missing = [str(p) for p in expected if not p.is_file() or p.stat().st_size == 0]
+    if missing:
+        raise FileNotFoundError(
+            f"Artefak reproduksi penuh hilang atau kosong: {', '.join(missing)}."
+        )
+
+
+def _run_all(args: argparse.Namespace) -> None:
+    experiments_dir = cast(Path, args.experiments_dir)
+    data_dir = cast(Path, args.data_dir)
+    figures_dir = cast(Path, args.figures_dir)
+    configs = sorted(experiments_dir.glob("*.yaml"))
+    if not configs:
+        raise FileNotFoundError(f"Tidak ada konfigurasi eksperimen YAML di {experiments_dir}.")
+    for config in configs:
+        metas = run_experiment(config, data_dir=data_dir)
+        print(f"[run] {config.stem}: {len(metas)} run.")
+    results = analyze_experiment("all", data_dir=data_dir)
+    print(f"[analyze] {len(results)} hasil analisis (termasuk summary).")
+    derived_dir = data_dir / "derived"
+    plotted: list[Path] = []
+    for poster in (False, True):
+        plots = plot_figures("all", derived_dir=derived_dir, figures_dir=figures_dir, poster=poster)
+        plotted += [p for res in plots for p in (res.pdf_path, res.png_path)]
+        print(f"[plot] {len(plots)} grafik (mode {'poster' if poster else 'laporan'}).")
+    args.clip = "all"
+    _run_animate(args, data_dir)
+    out_zip = package_raw_dataset(data_dir=data_dir, output_path=cast(Path, args.output))
+    _verify_all_artifacts(data_dir, plotted, cast(Path, args.animations_dir), out_zip)
+    print(f"[package] Arsip data mentah selesai dikemas ke {out_zip}.")
+    print("Reproduksi penuh selesai.")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -138,14 +282,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             outputs = ", ".join(f"{res.pdf_path} & {res.png_path}" for res in plot_results)
             mode_label = "poster" if poster else "laporan"
-            print(
-                f"Selesai merender {len(plot_results)} grafik (mode {mode_label}) -> {outputs}."
-            )
+            print(f"Selesai merender {len(plot_results)} grafik (mode {mode_label}) -> {outputs}.")
         elif command == "package":
             data_dir = cast(Path, args.data_dir)
             output_path = cast(Path, args.output)
             out_zip = package_raw_dataset(data_dir=data_dir, output_path=output_path)
             print(f"Arsip data mentah selesai dikemas ke {out_zip}.")
+        elif command == "animate":
+            _run_animate(args, cast(Path, args.data_dir))
+        elif command == "all":
+            _run_all(args)
         else:  # pragma: no cover - dijaga oleh argparse subparsers
             raise ValueError(f"Subperintah tidak dikenal: {command!r}.")
     except (FileNotFoundError, ValueError, TypeError) as exc:

@@ -16,3 +16,6 @@ dist/
 venv/
 dataset.zip
 .DS_Store
+
+# Klip animasi hasil render (dapat direproduksi lewat orbitsim animate)
+animations/
