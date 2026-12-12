@@ -529,10 +529,9 @@ def _annotate_early_escape(
     style: IntegratorVisualStyle,
     ann_text: str,
     poster: bool,
-    secondary_axes: Sequence[Axes] = (),
-    y_secondary_lasts: Sequence[float] = (),
+    secondary_markers: Sequence[tuple[Axes, float]] = (),
 ) -> None:
-    for ax in (ax_primary, *secondary_axes):
+    for ax, y_last in ((ax_primary, y_primary_last), *secondary_markers):
         ax.axvline(
             x_last,
             color=style.color,
@@ -541,10 +540,6 @@ def _annotate_early_escape(
             alpha=0.7,
             zorder=style.zorder,
         )
-    for ax, y_last in (
-        (ax_primary, y_primary_last),
-        *zip(secondary_axes, y_secondary_lasts, strict=True),
-    ):
         ax.plot(
             x_last,
             y_last,
@@ -1245,8 +1240,7 @@ def plot_f3(
                     style=style,
                     ann_text=ann_text,
                     poster=poster,
-                    secondary_axes=(ax_h,),
-                    y_secondary_lasts=(y_h_last,),
+                    secondary_markers=((ax_h, y_h_last),),
                 )
 
         ref_line = ax_h.axhline(
@@ -1951,14 +1945,11 @@ class _F6ScenarioData:
     integrator: str
     N_low: int
     N_high: int
-    k: npt.NDArray[np.float64]
     log10_a: npt.NDArray[np.float64]
     log10_T: npt.NDArray[np.float64]
     slope: float
     sigma_slope: float
     intercept: float
-    sigma_intercept: float
-    GM_ref: float
     GM_measured: float
     sigma_GM: float
     GM_rel_err: float
@@ -2007,13 +1998,14 @@ def _load_f6_data(csv_path: Path) -> list[_F6ScenarioData]:
             ),
         )
         first = grp[0]
+        _req_float(first.get("sigma_intercept"), "sigma_intercept", csv_path)
+        _req_float(first.get("GM_ref"), "GM_ref", csv_path)
         out.append(
             _F6ScenarioData(
                 scenario=scen,
                 integrator=first["integrator"].strip(),
                 N_low=_req_int(first.get("N_low"), "N_low", csv_path),
                 N_high=_req_int(first.get("N_high"), "N_high", csv_path),
-                k=np.array([_req_float(r.get("k"), "k", csv_path) for r in grp], dtype=np.float64),
                 log10_a=np.array(
                     [_req_float(r.get("log10_a"), "log10_a", csv_path) for r in grp],
                     dtype=np.float64,
@@ -2025,10 +2017,6 @@ def _load_f6_data(csv_path: Path) -> list[_F6ScenarioData]:
                 slope=_req_float(first.get("slope"), "slope", csv_path),
                 sigma_slope=_req_float(first.get("sigma_slope"), "sigma_slope", csv_path),
                 intercept=_req_float(first.get("intercept"), "intercept", csv_path),
-                sigma_intercept=_req_float(
-                    first.get("sigma_intercept"), "sigma_intercept", csv_path
-                ),
-                GM_ref=_req_float(first.get("GM_ref"), "GM_ref", csv_path),
                 GM_measured=_req_float(first.get("GM_measured"), "GM_measured", csv_path),
                 sigma_GM=_req_float(first.get("sigma_GM"), "sigma_GM", csv_path),
                 GM_rel_err=_req_float(first.get("GM_rel_err"), "GM_rel_err", csv_path),
@@ -2355,32 +2343,37 @@ def _load_f7_data(csv_path: Path) -> _F7Data:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _F7PanelSpec:
+    title: str
+    y_label: str
+    y_ana: npt.NDArray[np.float64]
+    y_sim: npt.NDArray[np.float64]
+    res: npt.NDArray[np.float64]
+    zero_line: bool = False
+    cap_top: bool = False
+    min_cap: float = 0.0
+    abs_note: bool = False
+
+
 def _plot_f7_quantity_pair(
     ax_main: Axes,
     ax_res: Axes,
     *,
-    title: str,
-    y_label: str,
+    panel: _F7PanelSpec,
     k_ana: npt.NDArray[np.float64],
-    y_ana: npt.NDArray[np.float64],
     k_sim: npt.NDArray[np.float64],
-    y_sim: npt.NDArray[np.float64],
-    residuals: npt.NDArray[np.float64],
     k_limits: tuple[float, float],
     sim_style: IntegratorVisualStyle,
     poster: bool,
-    zero_line: bool = False,
-    cap_top_from_sim: bool = False,
-    min_cap_top: float = 0.0,
-    residual_abs_note: bool = False,
 ) -> tuple[Any, ...]:
-    valid_ana = np.isfinite(y_ana)
-    valid_sim = np.isfinite(y_sim)
-    valid_res = np.isfinite(residuals)
+    valid_ana = np.isfinite(panel.y_ana)
+    valid_sim = np.isfinite(panel.y_sim)
+    valid_res = np.isfinite(panel.res)
 
     theory_line = ax_main.plot(
         k_ana[valid_ana],
-        y_ana[valid_ana],
+        panel.y_ana[valid_ana],
         color=REFERENCE_COLOR,
         linestyle="-",
         linewidth=2.2 if poster else 1.5,
@@ -2389,7 +2382,7 @@ def _plot_f7_quantity_pair(
     )[0]
     sim_line = ax_main.plot(
         k_sim[valid_sim],
-        y_sim[valid_sim],
+        panel.y_sim[valid_sim],
         color=sim_style.color,
         marker=sim_style.marker,
         markersize=7.2 if poster else 5.2,
@@ -2400,7 +2393,7 @@ def _plot_f7_quantity_pair(
         label=sim_style.label,
     )[0]
 
-    if zero_line:
+    if panel.zero_line:
         ax_main.axhline(
             0.0,
             color="#666666",
@@ -2410,14 +2403,14 @@ def _plot_f7_quantity_pair(
             zorder=2,
         )
 
-    if cap_top_from_sim and bool(np.any(valid_sim)):
-        sim_max = float(np.max(y_sim[valid_sim]))
-        top = max(sim_max * 1.35, min_cap_top)
+    if panel.cap_top and bool(np.any(valid_sim)):
+        sim_max = float(np.max(panel.y_sim[valid_sim]))
+        top = max(sim_max * 1.35, panel.min_cap)
         if top > 0.0:
             ax_main.set_ylim(bottom=0.0, top=top)
 
     res_k = k_sim[valid_res]
-    res_vals = residuals[valid_res]
+    res_vals = panel.res[valid_res]
     if res_vals.size > 0:
         max_abs = float(np.max(np.abs(res_vals)))
         exp = math.floor(math.log10(max_abs)) if max_abs > 0.0 else 0
@@ -2496,10 +2489,10 @@ def _plot_f7_quantity_pair(
                 guide_handles.append(h_esc)
 
     ax_main.tick_params(labelbottom=False)
-    ax_main.set_title(title)
-    ax_main.set_ylabel(y_label)
+    ax_main.set_title(panel.title)
+    ax_main.set_ylabel(panel.y_label)
 
-    res_prefix = "Res. (abs. k=1)" if residual_abs_note else "Res. rel."
+    res_prefix = "Res. (abs. k=1)" if panel.abs_note else "Res. rel."
     res_ylabel = f"{res_prefix}\n{scale_suffix}" if scale_suffix else res_prefix
     ax_res.set_ylabel(res_ylabel, fontsize=12.5 if poster else 8.8)
     ax_res.set_xlabel(r"Rasio kecepatan $k$ (tanpa dimensi)")
@@ -2507,19 +2500,6 @@ def _plot_f7_quantity_pair(
     ax_res.yaxis.set_major_locator(MaxNLocator(nbins=3))
 
     return tuple(guide_handles)
-
-
-@dataclass(frozen=True, slots=True)
-class _F7PanelSpec:
-    title: str
-    y_label: str
-    y_ana: npt.NDArray[np.float64]
-    y_sim: npt.NDArray[np.float64]
-    res: npt.NDArray[np.float64]
-    zero_line: bool = False
-    cap_top: bool = False
-    min_cap: float = 0.0
-    abs_note: bool = False
 
 
 def plot_f7(
@@ -2603,7 +2583,7 @@ def plot_f7(
         ),
         _F7PanelSpec(
             title=r"Energi Mekanik Spesifik $\varepsilon$",
-            y_label=r"Energi $\varepsilon$ (MJ/kg)",
+            y_label=r"$\varepsilon$ (MJ/kg)",
             y_ana=np.array([p.eps / mj_scale for p in data.analytic_curve], dtype=np.float64),
             y_sim=np.array([p.eps_sim / mj_scale for p in data.sim_points], dtype=np.float64),
             res=np.array([p.eps_rel for p in data.sim_points], dtype=np.float64),
@@ -2622,20 +2602,12 @@ def plot_f7(
             handles = _plot_f7_quantity_pair(
                 ax_main,
                 ax_res,
-                title=cfg.title,
-                y_label=cfg.y_label,
+                panel=cfg,
                 k_ana=k_ana,
-                y_ana=cfg.y_ana,
                 k_sim=k_sim,
-                y_sim=cfg.y_sim,
-                residuals=cfg.res,
                 k_limits=k_limits,
                 sim_style=sim_style,
                 poster=poster,
-                zero_line=cfg.zero_line,
-                cap_top_from_sim=cfg.cap_top,
-                min_cap_top=cfg.min_cap,
-                residual_abs_note=cfg.abs_note,
             )
             if idx == 0:
                 legend_handles = handles
@@ -2663,29 +2635,22 @@ def plot_f7(
 
 @dataclass(frozen=True, slots=True)
 class _F8SearchRow:
-    sub_experiment: str
     kind: str
-    scenario: str
     integrator: str
     N: int
     r_max_factor: float
     k_true: float
     k_analytic: float
     k_num: float
-    criteria_bias: float
     abs_criteria_bias: float
-    numerical_error: float
     abs_numerical_error: float
-    total_error: float
     abs_total_error: float
     u_richardson: float | None
 
 
 @dataclass(frozen=True, slots=True)
 class _F8CurveRow:
-    sub_experiment: str
     r_max_factor: float
-    k_true: float
     k_analytic: float
 
 
@@ -2738,28 +2703,24 @@ def _load_f8_data(csv_path: Path) -> _F8Data:
             row_int = row["integrator"].strip() or "verlet"
             if not integrator:
                 integrator = row_int
+            _req_float(row.get("criteria_bias"), "criteria_bias", csv_path)
+            _req_float(row.get("numerical_error"), "numerical_error", csv_path)
+            _req_float(row.get("total_error"), "total_error", csv_path)
             searches_by_sub.setdefault(sub, []).append(
                 _F8SearchRow(
-                    sub_experiment=sub,
                     kind=row["kind"].strip(),
-                    scenario=row_scen or scenario,
                     integrator=row_int,
                     N=_req_int(row.get("N"), "N", csv_path),
                     r_max_factor=_req_float(row.get("r_max_factor"), "r_max_factor", csv_path),
                     k_true=_req_float(row.get("k_true"), "k_true", csv_path),
                     k_analytic=_req_float(row.get("k_analytic"), "k_analytic", csv_path),
                     k_num=_req_float(row.get("k_num"), "k_num", csv_path),
-                    criteria_bias=_req_float(row.get("criteria_bias"), "criteria_bias", csv_path),
                     abs_criteria_bias=_req_float(
                         row.get("abs_criteria_bias"), "abs_criteria_bias", csv_path
-                    ),
-                    numerical_error=_req_float(
-                        row.get("numerical_error"), "numerical_error", csv_path
                     ),
                     abs_numerical_error=_req_float(
                         row.get("abs_numerical_error"), "abs_numerical_error", csv_path
                     ),
-                    total_error=_req_float(row.get("total_error"), "total_error", csv_path),
                     abs_total_error=_req_float(
                         row.get("abs_total_error"), "abs_total_error", csv_path
                     ),
@@ -2767,11 +2728,10 @@ def _load_f8_data(csv_path: Path) -> _F8Data:
                 )
             )
         elif rt == "analytic_curve":
+            _req_float(row.get("k_true"), "k_true", csv_path)
             curves_by_sub.setdefault(sub, []).append(
                 _F8CurveRow(
-                    sub_experiment=sub,
                     r_max_factor=_req_float(row.get("r_max_factor"), "r_max_factor", csv_path),
-                    k_true=_req_float(row.get("k_true"), "k_true", csv_path),
                     k_analytic=_req_float(row.get("k_analytic"), "k_analytic", csv_path),
                 )
             )
@@ -3097,9 +3057,7 @@ def plot_f8(
 
 @dataclass(frozen=True, slots=True)
 class _F9Point:
-    N: int
     dt_s: float
-    termination_reason: str
     e_glob: float
     included_in_fit: bool
     exclusion_reason: str
@@ -3108,7 +3066,6 @@ class _F9Point:
 @dataclass(frozen=True, slots=True)
 class _F9IntegratorSeries:
     integrator: str
-    expected_order: int
     fit_status: str
     n_points_total: int
     n_points_used: int
@@ -3184,21 +3141,21 @@ def _load_f9_data(csv_path: Path) -> list[_F9ExperimentData]:
             first = grp[0]
             if first_exp_row is None:
                 first_exp_row = first
-            pts = [
-                _F9Point(
-                    N=_req_int(r.get("N"), "N", csv_path),
-                    dt_s=_req_float(r.get("dt_s"), "dt_s", csv_path),
-                    termination_reason=r["termination_reason"].strip(),
-                    e_glob=_req_float(r.get("e_glob"), "e_glob", csv_path),
-                    included_in_fit=_opt_bool(r.get("included_in_fit")) is True,
-                    exclusion_reason=r["exclusion_reason"].strip(),
+            _req_int(first.get("expected_order"), "expected_order", csv_path)
+            pts: list[_F9Point] = []
+            for r in grp:
+                _req_int(r.get("N"), "N", csv_path)
+                pts.append(
+                    _F9Point(
+                        dt_s=_req_float(r.get("dt_s"), "dt_s", csv_path),
+                        e_glob=_req_float(r.get("e_glob"), "e_glob", csv_path),
+                        included_in_fit=_opt_bool(r.get("included_in_fit")) is True,
+                        exclusion_reason=r["exclusion_reason"].strip(),
+                    )
                 )
-                for r in grp
-            ]
             series_list.append(
                 _F9IntegratorSeries(
                     integrator=integ,
-                    expected_order=_req_int(first.get("expected_order"), "expected_order", csv_path),
                     fit_status=first["fit_status"].strip(),
                     n_points_total=_req_int(first.get("n_points_total"), "n_points_total", csv_path),
                     n_points_used=_req_int(first.get("n_points_used"), "n_points_used", csv_path),
@@ -3220,6 +3177,16 @@ def _load_f9_data(csv_path: Path) -> list[_F9ExperimentData]:
             )
         )
     return out
+
+
+def _f9_xy(
+    points: Sequence[_F9Point],
+    t_scale: float,
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    return (
+        np.array([pt.dt_s / t_scale for pt in points], dtype=np.float64),
+        np.array([max(pt.e_glob, LOG_DISPLAY_FLOOR) for pt in points], dtype=np.float64),
+    )
 
 
 def _plot_f9_panel(
@@ -3278,11 +3245,7 @@ def _plot_f9_panel(
 
     for idx, series in enumerate(exp_data.integrators):
         style = _integrator_style(series.integrator, idx)
-        all_x = np.array([pt.dt_s / t_scale for pt in series.points], dtype=np.float64)
-        all_y = np.array(
-            [max(pt.e_glob, LOG_DISPLAY_FLOOR) for pt in series.points],
-            dtype=np.float64,
-        )
+        all_x, all_y = _f9_xy(series.points, t_scale)
         ax.plot(
             all_x,
             all_y,
@@ -3340,11 +3303,7 @@ def _plot_f9_panel(
             )
 
         if included:
-            inc_x = np.array([pt.dt_s / t_scale for pt in included], dtype=np.float64)
-            inc_y = np.array(
-                [max(pt.e_glob, LOG_DISPLAY_FLOOR) for pt in included],
-                dtype=np.float64,
-            )
+            inc_x, inc_y = _f9_xy(included, t_scale)
             ax.plot(
                 inc_x,
                 inc_y,
@@ -3370,11 +3329,7 @@ def _plot_f9_panel(
 
         if excl_non_asym:
             has_non_asym = True
-            ex_x = np.array([pt.dt_s / t_scale for pt in excl_non_asym], dtype=np.float64)
-            ex_y = np.array(
-                [max(pt.e_glob, LOG_DISPLAY_FLOOR) for pt in excl_non_asym],
-                dtype=np.float64,
-            )
+            ex_x, ex_y = _f9_xy(excl_non_asym, t_scale)
             ax.plot(
                 ex_x,
                 ex_y,
@@ -3390,11 +3345,7 @@ def _plot_f9_panel(
 
         if excl_roundoff:
             has_roundoff = True
-            ro_x = np.array([pt.dt_s / t_scale for pt in excl_roundoff], dtype=np.float64)
-            ro_y = np.array(
-                [max(pt.e_glob, LOG_DISPLAY_FLOOR) for pt in excl_roundoff],
-                dtype=np.float64,
-            )
+            ro_x, ro_y = _f9_xy(excl_roundoff, t_scale)
             ax.plot(
                 ro_x,
                 ro_y,
@@ -3551,7 +3502,6 @@ class _F10RunData:
     N: int
     termination_reason: str
     T_orbit_s: float | None
-    t_stop_s: float
     annotation: str
     t_s: npt.NDArray[np.float64]
     t_orbits: npt.NDArray[np.float64] | None
@@ -3581,6 +3531,7 @@ def _load_f10_runs(csv_path: Path) -> list[_F10RunData]:
     runs: list[_F10RunData] = []
     for rid, grp in grouped.items():
         first = grp[0]
+        _req_float(first.get("t_stop_s"), "t_stop_s", csv_path)
         runs.append(
             _F10RunData(
                 run_id=rid,
@@ -3590,7 +3541,6 @@ def _load_f10_runs(csv_path: Path) -> list[_F10RunData]:
                 N=_req_int(first.get("N"), "N", csv_path),
                 termination_reason=first["termination_reason"].strip(),
                 T_orbit_s=_opt_float(first.get("T_orbit_s")),
-                t_stop_s=_req_float(first.get("t_stop_s"), "t_stop_s", csv_path),
                 annotation=first.get("annotation", "").strip(),
                 t_s=np.array(
                     [_req_float(r.get("t_s"), "t_s", csv_path) for r in grp], dtype=np.float64
@@ -3747,10 +3697,6 @@ def plot_figure(
             derived_dir=derived_dir,
             figures_dir=figures_dir,
             poster=poster,
-        )
-    if key in PLANNED_FIGURES:
-        raise ValueError(
-            f"Grafik {key!r} belum diimplementasikan (tersedia saat ini: {', '.join(SUPPORTED_FIGURES)})."
         )
     available = ", ".join((*SUPPORTED_FIGURES, "all"))
     raise ValueError(f"ID grafik tidak dikenal: {figure_id!r}. Pilihan tersedia: {available}.")

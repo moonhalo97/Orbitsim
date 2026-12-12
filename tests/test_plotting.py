@@ -231,16 +231,16 @@ r_max_factor: 50
         cfg_path = cfg_dir / filename
         cfg_path.write_text(text, encoding="utf-8")
 
-    first_batch = ("e1a", "e1b", "e2a", "e2b", "e2c")
-    second_batch = ("e2d", "e3a", "e3b", "e3c", "e3d")
-    for exp_id in first_batch:
+    first_group = ("e1a", "e1b", "e2a", "e2b", "e2c")
+    second_group = ("e2d", "e3a", "e3b", "e3c", "e3d")
+    for exp_id in first_group:
         run_experiment(cfg_dir / f"{exp_id}.yaml", data_dir=staging_data)
-    for exp_id in first_batch:
+    for exp_id in first_group:
         analyze_experiment(exp_id, data_dir=staging_data)
 
-    for exp_id in second_batch:
+    for exp_id in second_group:
         run_experiment(cfg_dir / f"{exp_id}.yaml", data_dir=staging_data)
-    for exp_id in second_batch:
+    for exp_id in second_group:
         analyze_experiment(exp_id, data_dir=staging_data)
 
     derived_only = root / "isolated_derived"
